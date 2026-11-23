@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QPushButton>
+#include <QSignalSpy>
 #include <QWidget>
 
 #include <cstdio>
@@ -96,6 +97,20 @@ int main(int argc, char* argv[])
     slice.setFrequency(3.800);
     report("80m button highlighted on 3.800 MHz",
            btn80 && btn80->isChecked() && btnGen && !btnGen->isChecked());
+
+    QSignalSpy bandSelections(&menu, &SpectrumOverlayMenu::bandSelected);
+    if (btn40 && btn20) {
+        btn40->click();
+        btn20->click();
+    }
+    report("Band buttons request 40m LSB and then 20m USB",
+           bandSelections.size() == 2
+               && bandSelections.at(0).at(0).toString() == QStringLiteral("40m")
+               && bandSelections.at(0).at(1).toDouble() == 7.200
+               && bandSelections.at(0).at(2).toString() == QStringLiteral("LSB")
+               && bandSelections.at(1).at(0).toString() == QStringLiteral("20m")
+               && bandSelections.at(1).at(1).toDouble() == 14.225
+               && bandSelections.at(1).at(2).toString() == QStringLiteral("USB"));
 
     // Test with XVTR bands
     QVector<SpectrumOverlayMenu::XvtrBand> xvtrs = {

@@ -832,6 +832,51 @@ void testCompoundModeWrite()
           "plain USB clears DATA in the same compound write");
 }
 
+void testIc7300Mk2SsbBandTransitions()
+{
+    IcomCivBackend backend;
+    Access::prepare(backend, "IC-7300MK2");
+    Access::sendConnectReadBurst(backend);
+    const auto startup = Access::issued(backend);
+    check(writes(startup, cmd::kSetFreq, std::nullopt).empty()
+              && writes(startup, cmd::kVfoMode, vfoMode::kSelected).empty(),
+          "IC-7300MK2 startup reads its VFO without changing frequency or mode");
+
+    struct BandTarget {
+        std::uint64_t frequencyHz;
+        const char* mode;
+        CivMode wireMode;
+    };
+    constexpr BandTarget targets[] = {{7'200'000, "LSB", CivMode::Lsb},
+                                      {14'225'000, "USB", CivMode::Usb}};
+    for (const BandTarget& target : targets) {
+        Access::forget(backend);
+        const QString mode = QString::fromLatin1(target.mode);
+        const auto modeByte = static_cast<std::uint8_t>(target.wireMode);
+        backend.setSliceMode(0, mode);
+        backend.requestSliceTune(0, {static_cast<double>(target.frequencyHz),
+                                    SliceTuneRequest::PanIntent::AllowRecenter});
+        const auto outbound = Access::issued(backend);
+        const auto modeWrites = writes(outbound, cmd::kVfoMode, vfoMode::kSelected);
+        const auto tunes = writes(outbound, cmd::kSetFreq, std::nullopt);
+        check(modeWrites.size() == 1 && modeWrites.front().data.size() == 3
+                  && modeWrites.front().data[0] == modeByte && modeWrites.front().data[1] == 0,
+              "IC-7300MK2 writes the destination sideband with DATA off");
+        check(tunes.size() == 1 && decodeFreq(tunes.front().data) == target.frequencyHz,
+              "IC-7300MK2 tunes the new band's frequency");
+
+        Access::forget(backend);
+        QSignalSpy slice(&backend, &IRadioBackend::sliceChanged);
+        Access::deliver(backend, frame(cmd::kReadFreq, std::nullopt, encodeFreq(target.frequencyHz)));
+        Access::deliver(backend, frame(cmd::kVfoMode, vfoMode::kSelected, {modeByte, 0x00, 0x01}));
+        check(Access::frequency(backend) == target.frequencyHz
+                  && std::any_of(slice.cbegin(), slice.cend(), [&mode](const QList<QVariant>& args) {
+                      return args.at(1).value<SliceDelta>().mode == mode;
+                  }),
+              "IC-7300MK2 readback publishes the new frequency and sideband");
+    }
+}
+
 // A drag is one IF width plus a matched PBT pair, never a slot change.
 void testPassbandDecomposition()
 {
@@ -1991,6 +2036,7 @@ int main(int argc, char** argv)
     testWfmRefusesTransmit();
     testPcAudioRestoresUsb();
     testCompoundModeWrite();
+    testIc7300Mk2SsbBandTransitions();
     testPassbandDecomposition();
     testPanIntents();
     testScrollFPanIntents();
