@@ -30,6 +30,8 @@
 #include <QPair>
 #include <QSet>
 #include <QString>
+#include <QVariant>
+#include <QVariantMap>
 #include <QVector>
 #include <array>
 #include <atomic>
@@ -44,6 +46,7 @@ class QTimer;
 namespace AetherSDR {
 
 class RadioModel;
+class IRadioBackend;
 class AudioEngine;
 class SliceModel;
 class PanadapterModel;
@@ -67,6 +70,7 @@ struct TciClientInfo {
     bool    iq{false};
     bool    rxSensors{false};
     bool    txSensors{false};
+    bool    hwSensors{false};
 };
 
 // TCI WebSocket server — exposes radio state and audio over the TCI protocol.
@@ -87,9 +91,13 @@ class TciServer : public QObject {
     friend class Hl2TciSignalingTest;
     friend class TxOperationIntegrationTestAccess;
     friend class TciAntennaExtensionTest;
+    friend class TciHwSensorsTestAccess;
     friend class TciExtensionSetTest;
+    friend class TciHl2ExtensionTest;
+    friend class TciTxPassbandExtensionTest;
     friend class TciRxGainExtensionTest;
     friend class TciSpanExtensionTest;
+    friend class TciTxPowerExtensionTest;
 
 public:
     explicit TciServer(RadioModel* model, QObject* parent = nullptr);
@@ -125,6 +133,11 @@ public:
     bool lineOutIncludeTx() const { return m_lineOutIncludeTx; }
     void setLineOutPcAudioOffConsent(bool enabled);
     bool lineOutPcAudioOffConsent() const { return m_lineOutPcAudioOffConsent; }
+    // "Allow TCI clients to change HL2 hardware", off by default: whether an
+    // aethersdr_hl2_* set is accepted. Reads answer either way. Persisted in
+    // the TciExtensions settings object.
+    void setHl2HardwareChangesAllowed(bool allowed);
+    bool hl2HardwareChangesAllowed() const { return m_hl2HardwareChangesAllowed; }
     // The application owns PC Audio preferences; refresh after its toggle.
     void updateLineOutCapture();
     // Thread-safe owning ingress, safe even if a source callback overlaps
@@ -198,6 +211,7 @@ public slots:
 signals:
     void lineOutIncludeTxChanged(bool enabled);
     void lineOutPcAudioOffConsentChanged(bool enabled);
+    void hl2HardwareChangesAllowedChanged(bool allowed);
     void clientCountChanged(int count);
     void rxBindingsChanged();
     // Fired whenever the client list or any client's subscriptions change
@@ -229,6 +243,10 @@ private slots:
     void onTextMessage(const QString& msg);
     void onBinaryMessage(const QByteArray& data);
     void broadcastStatus();
+    // Sends hw_sensors to each enabled client whose interval is due, then
+    // re-arms m_hwSensorsTimer for the earliest next one. Parked (stopped)
+    // while the radio is disconnected; the reconnect re-arms it.
+    void serviceHwSensors();
 
 private:
     struct ClientState;
@@ -274,6 +292,33 @@ private:
     bool announceExtensionSet();
     void handleExtensionEnable(TciClient* ws, const QString& cmd);
     void handleExtensionCommand(TciClient* ws, const QString& cmd);
+    // Extension group `hl2` (TciHl2Extension.h).
+    void registerHl2Group();
+    TciExtensionSet::Result handleHl2(const QString& name, const QStringList& args);
+    bool hl2Offered() const;
+    QStringList hl2StateLines();
+    // hw.get, answered synchronously by the backend; nullopt if it did not.
+    std::optional<QVariantMap> hl2Hardware();
+    QString hl2FilterBoardLine();
+    void bindHl2Backend();
+    void onHl2ExtensionResult(quint64 requestId, const QVariant& result);
+    void onHl2ExtensionError(quint64 requestId, const QString& reason);
+    void onHl2ExtensionStatus(const QString& ns, const QString& kind, const QVariantMap& fields);
+    void queueHl2FilterNotice();
+    bool broadcastHl2FilterBoard();
+    QString hl2SetRefusal() const;
+    void warnHl2SetRefused(const QString& refusal);
+    void onHl2TransmitStateChanged();
+    // Applies the newest filter board set held in the rate window.
+    void flushHl2Set();
+    // Extension group `tx_filter_band` (TciTxPassbandExtension.h).
+    void registerTxPassbandGroup();
+    TciExtensionSet::Result handleTxPassband(const QStringList& args);
+    bool txPassbandOffered() const;
+    QString txPassbandStateLine() const;
+    int extensionTxTrx() const;
+    void queueTxPassbandNotice();
+    bool broadcastTxPassband();
     // Extension groups `rx_rf_gain`, `rx_auto_rf_gain`, `rx_overload`
     // (TciRxGainExtension.h).
     void registerRxGainGroups();
@@ -311,6 +356,19 @@ private:
     bool broadcastSpan();
     void armSpanAnswerTimer();
     void broadcastBinary(const QByteArray& data);
+    // Extension group `tx_power_max` (TciTxPowerExtension.h).
+    struct TxPowerMax {
+        int trx{-1};    // -1: not offered
+        int watts{0};   // TransmitModel::maxPowerLevel()
+        bool operator==(const TxPowerMax&) const = default;
+    };
+    void registerTxPowerMaxGroup();
+    void wireTxPowerMaxSlice(SliceModel* slice);
+    TxPowerMax currentTxPowerMax() const;
+    bool txPowerMaxOffered() const;
+    QString txPowerMaxLine(const TxPowerMax& state) const;
+    TciExtensionSet::Result handleTxPowerMax(const QStringList& args);
+    bool broadcastTxPowerMax();
     // Extension groups `rx_antenna` and `tx_antenna` (TciAntennaExtension.h).
     enum class AntennaLine { RxList, RxSelection, TxList, TxSelection };
     static constexpr int kAntennaLineKinds = 4;
@@ -369,6 +427,10 @@ private:
     void tuneSliceAndConfirm(
         TciClient* client, int trx, int channel, int sliceId, long long frequencyHz);
     void promoteTxSliceAndContinue(int sliceId, std::function<void(bool)> continuation);
+    // As above, with the backend's reply passed up: a caller that must tell a
+    // keyed refusal (RadioControlReply::kRefusedWhileKeyed) from any other.
+    void promoteTxSliceWithReply(int sliceId,
+                                 std::function<void(bool, const RadioControlReply&)> continuation);
     void reapCreatedVfoBSlice(int sliceId);
     void createTxSliceForVfoB(TciClient* client,
         const TciProtocol::VfoRequest& request,
@@ -436,6 +498,9 @@ private:
         quint64 lineOutGeneration{0};
         bool         rxSensorsEnabled{false};
         bool         txSensorsEnabled{false};
+        bool         hwSensorsEnabled{false};
+        int          hwSensorsIntervalMs{TciProtocol::kHwSensorsDefaultIntervalMs};
+        qint64       hwSensorsDueAtMs{-1};   // m_tciPttTelemetryClock time
         bool         extensionsEnabled{false};  // sent aethersdr_ext_enable:true
         QString      extensionsAdvertised;      // last aethersdr_ext: line sent
         // TCI IQ subscriptions are per client AND per receiver. SDC can open
@@ -490,6 +555,7 @@ private:
     void syncLineOutClient(const ClientState& client);
     bool m_lineOutIncludeTx{false};
     bool m_lineOutPcAudioOffConsent{false};
+    bool m_hl2HardwareChangesAllowed{false};
     bool m_lineOutCaptureWanted{false};
     TciClient* clientById(quint64 id) const;
     void resetClientRx(ClientState& client);
@@ -552,6 +618,25 @@ private:
     // number), cleared on disconnect. Injected into every TciProtocol.
     TciTrxMap m_trxMap;
     TciExtensionSet m_extensions;
+    // The client whose extension command is being handled, for a group whose
+    // answer arrives later (aethersdr_hl2_ioboard_status).
+    QPointer<TciClient> m_extensionRequester;
+    // Extension set, HL2 group. Request ids in their own decade (0x07..), so
+    // they cannot answer or be answered by the setup page's or the bridge's.
+    quint64           m_hl2NextRequestId{0x0700000000000000ull};
+    QPointer<IRadioBackend> m_hl2Backend;
+    QList<QMetaObject::Connection> m_hl2Connections;
+    QHash<quint64, QPointer<TciClient>> m_hl2IoBoardPending;
+    std::unique_ptr<TciExtensionNotice> m_hl2FilterNotice;
+    // Filter board and HPF the enabled clients were last sent (state lines or
+    // a hw status); a notice is queued when a status moves them.
+    std::optional<QPair<int, bool>> m_hl2LastFilter;
+    // A filter board set waiting for the rate window, newest wins, and who
+    // asked; refusal warnings already shown in this transmit state.
+    QTimer*           m_hl2SetRateTimer{nullptr};
+    std::optional<QVariantMap> m_hl2SetPending;
+    QPointer<TciClient> m_hl2SetRequester;
+    QSet<QString>     m_hl2RefusalWarned;
     // Receive gain group notices: the trxs whose range or gain line is due.
     QSet<int> m_rxGainRangeDue;
     QSet<int> m_rxGainDue;
@@ -583,6 +668,29 @@ private:
         RadioControlSession session{};
     };
     QHash<int, CreatedVfoBPan> m_createdVfoBPans;
+    // #7589: TCI's own teardown of a created VFO-B route (client gone, or
+    // split:false) whose TX move back to VFO A was refused because the radio
+    // was keyed. The route stays bound TciCreated while it is owed; the finish
+    // (TX to VFO A, reap, held confirmation) runs at the head of
+    // drainDeferredRoutingAndPtt(), once isRadioTransmitting() is false and
+    // before any deferred route command.
+    struct OwedRouteFinish {
+        int rxSliceId{-1};
+        int createdSliceId{-1};
+        QPointer<SliceModel> rx;
+        QPointer<SliceModel> created;
+        RadioControlSession session{};
+        int trx{0};
+        std::optional<QString> confirmation;   // a held split:false
+    };
+    std::optional<OwedRouteFinish> m_owedRouteFinish;
+    QTimer* m_owedRouteRetryTimer{nullptr};
+    int m_owedRouteRetries{0};
+    void oweRouteFinish(const OwedRouteFinish& owed);
+    void startOwedRouteFinish();
+    void dropOwedRoute();
+    void giveUpOwedRoute();
+    void claimOwedRoute(int txSliceId, bool reassertsSplit = false);
     struct PendingTrxRequest
     {
         QPointer<TciClient> client;
@@ -609,6 +717,7 @@ private:
     quint64 m_routeTransitionGeneration { 0 };
     QString m_lastRouteError;
     QTimer*           m_meterTimer{nullptr};  // 200ms status broadcast
+    QTimer*           m_hwSensorsTimer{nullptr};  // single-shot, per-client intervals
     QTimer*           m_daxReleaseTimer{nullptr}; // debounced DAX RX teardown
     // Rate limiter for drive:/tune_drive: (#4161). A power-slider drag steps
     // the value ~40 times a second and each step is a separate radio command,
@@ -623,6 +732,8 @@ private:
     // Last resolved TX-slice trx, used to label drive:/tune_drive: when a
     // band-change slice recreation momentarily leaves no slice marked TX.
     int               m_lastTxTrx{0};
+    // Extension set, TX passband notice: posted, then rate-limited.
+    std::unique_ptr<TciExtensionNotice> m_txPassbandNotice;
     // Extension set, antenna notices: per line kind, the trx numbers pending.
     std::array<QSet<int>, kAntennaLineKinds> m_antennaPending;
     std::unique_ptr<TciExtensionNotice> m_antennaNotice;
@@ -634,6 +745,10 @@ private:
     // a notice carries what moved; a dispatched set owes its trx a line even
     // when the radio kept the span it had.
     std::unique_ptr<TciExtensionNotice> m_spanNotice;
+    // Extension set, transmit ceiling: the last state sent to enabled clients,
+    // kept with none enabled too.
+    std::unique_ptr<TciExtensionNotice> m_txPowerMaxNotice;
+    TxPowerMax        m_txPowerMaxAnnounced;
     QTimer*           m_spanAnswerTimer{nullptr};  // the nearest owed deadline
     QHash<int, qint64> m_spanAnnounced;
     QString           m_spanRatesAnnounced;

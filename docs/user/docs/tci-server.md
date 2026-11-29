@@ -38,6 +38,7 @@ TCI was created by Expert Electronics for ExpertSDR3 and is now widely supported
 | **TX** | Level meter and gain for transmit audio arriving from TCI clients. **Right-click** it to open **TX overflow handling** (see [TX overflow handling](#tx-overflow-handling)). |
 | **Include TX (Line Out)** | Includes TX monitor audio present in the radio speaker mix in the separate Line Out recording stream. PC Audio is optional. Off by default. |
 | **Line Out with PC Audio off** | Explicitly allows Line Out to keep the radio audio stream open when PC Audio is off. Off by default; this mutes the radio speaker, headphone and line-out outputs while a TCI client records. |
+| **Allow TCI clients to change HL2 hardware** | Shown while a Hermes-Lite 2 is connected. Lets a client that enabled the [AetherSDR extension set](#aethersdr-extension-set) change the HL2 filter board setting. Off by default; clients can read the setting either way. |
 | **Port:** | TCP port the server listens on. Default **50001**. |
 | **Enabled / Disabled** | Starts or stops the server. |
 
@@ -74,6 +75,14 @@ audio_stop:0;            # stop it
 ```
 
 ## Using TCI with other programs
+
+**A client that goes silent is dropped.** After 5 s without any message from a
+client, AetherSDR sends it a WebSocket ping, which every standard WebSocket
+library answers by itself. A client that has sent nothing, not even that
+answer, for 15 s is disconnected; if it was transmitting, the radio unkeys.
+This covers a client that loses power or network without closing its
+connection, which would otherwise stay keyed until the operating system gives up
+on it, often after more than ten minutes.
 
 When a VFO-B request needs a new receiver, AetherSDR waits for its acknowledged
 identity and radio status before selecting it for TX. A delayed reply cannot
@@ -266,7 +275,7 @@ AetherSDR implements the TCI 2.0 command set, including:
 | Audio streaming | `audio_start/stop`, `audio_samplerate`, `audio_stream_sample_type`, `audio_stream_channels`, `audio_stream_samples` |
 | IQ | `iq_start/stop`, `iq_samplerate` |
 | Spots | `spot`, `spot_delete`, `spot_clear`, `clicked_on_spot` |
-| Sensors | `rx_sensors_enable`, `tx_sensors_enable`, `rx_channel_sensors`, `tx_sensors` |
+| Sensors | `rx_sensors_enable`, `tx_sensors_enable`, `hw_sensors_enable`, `rx_channel_sensors`, `tx_sensors`, `hw_sensors` |
 | Digital | `digl_offset`, `digu_offset` |
 
 Notes:
@@ -299,6 +308,7 @@ Notes:
 ```
 rx_sensors_enable:true;    # S-meter updates
 tx_sensors_enable:true;    # power, SWR, mic and ALC while transmitting or tuning
+hw_sensors_enable:true,500;  # supply voltage, current and temperature
 ```
 
 RX sensors broadcast each receiver's S-meter in dBm:
@@ -310,6 +320,23 @@ rx_channel_sensors:0,0,-97.3;
 TX sensors broadcast during transmit and tune, including ALC. They follow this
 station's own transmission only: on a multiFLEX radio, another station's
 transmission sends none.
+
+Hardware sensors go only to the client that enabled them, as
+`hw_sensors:<volts>,<amps>,<°C>;`, every 30–1000 ms (200 ms when the interval
+is left out). `hw_sensors_enable` gets no reply. A value the radio does not
+measure is sent as `NaN`, because the three fields are positional and the
+specification forbids empty arguments. No radio reports its current
+consumption, so the second field is always `NaN`. A Hermes-Lite 2 reports
+temperature only:
+
+```
+hw_sensors:NaN,NaN,42.0;
+```
+
+A FLEX reports supply voltage and temperature. An ANAN reports its supply rail
+only, `hw_sensors:<volts>,NaN,NaN;`. An Icom sends `NaN` in the first field:
+its Vd meter is the PA drain voltage, not the supply voltage the field names.
+A radio that measures none of the three sends nothing.
 
 The SWR field is the same trusted SWR the S-meter shows. A reading taken
 without measurable forward power, for example in a speech pause, does not
@@ -344,7 +371,9 @@ as it needs, and may send none. On a Hermes-Lite 2 with one receiver, for
 example:
 
 ```
-aethersdr_ext:1,rx_antenna,tx_antenna,rx_rf_gain,rx_auto_rf_gain,rx_overload;
+aethersdr_ext:1,tx_filter_band,hl2,rx_antenna,tx_antenna,rx_rf_gain,rx_auto_rf_gain,rx_overload,tx_power_max;
+aethersdr_tx_filter_band:0,100,2900;
+aethersdr_hl2_filter_board:n2adr_rxtx,false;
 aethersdr_rx_antennas:0,ANT;
 aethersdr_rx_antenna:0,ANT;
 aethersdr_tx_antennas:0,ANT,RF1;
@@ -353,6 +382,7 @@ aethersdr_rx_rf_gain_range:0,-12,48,1;
 aethersdr_rx_rf_gain:0,20;
 aethersdr_rx_auto_rf_gain:false;
 aethersdr_rx_overload:clean,false,0;
+aethersdr_tx_power_max:0,5;
 ```
 
 On a radio that offers no item, the answer is `aethersdr_ext:1;` alone.
@@ -366,6 +396,107 @@ On a radio that offers no item, the answer is `aethersdr_ext:1;` alone.
   extension traffic to that client, and so does disconnecting.
 - The older extensions (`rx_record`, `rx_play`, `tx_gain`, `active_slice`,
   `rx_ctun_ex`) work without the enable, as before.
+
+#### Asking for a new extension
+
+An extension is anything a client sees that TCI 2.1 does not define: a new
+command, a new argument, field or value on an existing command, or a new
+extension set. If your TCI client needs one, start by joining the AetherSDR
+Discord's TCI channel and making the case for it there:
+<https://discord.gg/XFJkKeHeqB>. The request then goes through an RFC, and its
+pull request must give all of the following in its description:
+
+- **The user need**, naming the **released** client that asks for it.
+- **Prior art**: a search for an existing implementation that already does
+  this (TCI-X, another server). If one exists, AetherSDR adopts its name under
+  the `aethersdr_` prefix rather than inventing a new one.
+- **Why TCI 2.1 is not enough.**
+- **A regression commitment**: the author fixes any regression in the
+  extension for two releases after it ships. One that breaks in a release and
+  is not fixed by the next one is removed.
+- **Compatibility evidence**: a test plan, and the results of base runs with
+  WSJT-X on a radio, showing that a plain TCI 2.1 client sees no change and
+  receives no extension traffic.
+
+Every extension joins the opt-in `aethersdr_` set. AetherSDR adds no bare
+commands and gives no TCI 2.1 command a new meaning, except to fix a
+spec-compliance bug. The older extensions (`rx_record`, `rx_play`, `tx_gain`,
+`active_slice`, `rx_ctun_ex`) and the `dsb` modulation value are frozen: they
+keep working but gain nothing new. Only the maintainer can waive an item, by
+saying so on the pull request. The contributor rules are in
+[`AGENTS.md`](https://github.com/aethersdr/AetherSDR/blob/main/AGENTS.md#tci-extensions-beyond-tci-21)
+and were ruled on
+[#7312](https://github.com/aethersdr/AetherSDR/issues/7312).
+
+#### TX passband: `tx_filter_band`
+
+Offered when the connected radio has TX low and high cut controls (the Phone
+applet's), for example a Flex or a Hermes-Lite 2. Not on the simulator, an
+RTL-SDR, or an Icom without a TX bandwidth profile.
+
+```
+aethersdr_tx_filter_band:0;             # read
+aethersdr_tx_filter_band:0,100,2900;    # set low and high cut, audio Hz
+```
+
+- `<trx>` is the transmit receiver. A read or set for another one is ignored.
+  When transmit moves to another receiver, the line is sent again; the last
+  line sent names the new `<trx>`, and an earlier one may still name the old.
+- Values are positive audio Hz, as in the Phone applet; the sideband follows the
+  mode. A negative value is taken as positive and a reversed pair is swapped.
+- The value is set the way the Phone applet sets it: 0 to 10000 Hz, at least
+  50 Hz wide. On a radio with fixed edges (an Icom) it goes to the nearest ones.
+- Every change, from any source (the Phone applet, a TX profile, CAT, another
+  client), is sent as `aethersdr_tx_filter_band:<trx>,<low>,<high>;` to every
+  client that enabled the set. That is also the answer to a set. A set that the
+  limits changed but that left the passband as it was is answered to the
+  sender only. A set that changes nothing gets no answer.
+- Allowed while transmitting, as in the Phone applet, except on a Hermes-Lite 2:
+  there a set while transmitting is refused, the passband stays as it was, and
+  the line sent back carries the unchanged pair. Unkeyed it applies at once.
+- The value is the operator's setting. On a Hermes-Lite 2 it applies to USB
+  and LSB voice; CW, AM, FM and the digital modes transmit with their mode's
+  own passband.
+
+#### Hermes-Lite 2 hardware: `hl2`
+
+Offered while a Hermes-Lite 2 is connected (a radio that answers the HL2
+settings of **Radio Setup → HL2 Hardware**). Not on any other radio.
+
+```
+aethersdr_hl2_filter_board;                     # read
+aethersdr_hl2_filter_board:n2adr_txonly,true;   # set the board and its HPF
+aethersdr_hl2_ioboard_status;                   # read the IO board, once
+```
+
+- **Changes need the operator's permission.** A set is accepted only while
+  **Allow TCI clients to change HL2 hardware** is on in the
+  [TCI Server applet](#the-tci-server-applet). It is off by default. While it
+  is off, every set is refused the way the refusals below are: the client that
+  sent it gets the setting that stands, and AetherSDR shows the reason. Reads
+  always work.
+- **Filter board.** `<board>` is `none`, `n2adr_rxtx` (N2ADR, receive and
+  transmit) or `n2adr_txonly` (N2ADR, transmit only); `<hpf>` is the 3 MHz
+  high-pass, `true` or `false`. This is the HL2 Hardware page's setting and is
+  saved the same way. The high-pass applies to `n2adr_txonly` only, as on that
+  page; with another board a set leaves it as it is. A set is refused while
+  transmitting or tuning, or while the radio is still finishing a
+  transmission, because the board's relays follow the transmit
+  filter: the client that sent it gets the setting that stands, and AetherSDR
+  shows the reason. It is also refused before the radio has an identity to
+  save the setting against. Every change, from the page or another client, is
+  sent as `aethersdr_hl2_filter_board:<board>,<hpf>;` to every client that
+  enabled the set. A change made on the page wins over a client's set that
+  had not been applied yet. With the setting on, a set that changes nothing gets no
+  answer, unless it asked for an HPF the board does not use; then it gets the
+  setting that stands.
+- **IO board status.** Read from the N2ADR IO board when asked, and answered
+  only to the client that asked:
+  `aethersdr_hl2_ioboard_status:<pins>,<receiving>,<in1>,<in2>,<in3>,<in4>,<in5>,<tuner>,<fault>,<firmware>;`
+  (`<pins>` the input pin byte, `<tuner>` 238 = send RF, 0 = tuned, 240 or
+  more = failed). `aethersdr_hl2_ioboard_status:none;` when no IO board
+  answers, the radio is not connected, or another read is still pending. It is
+  never sent unasked.
 
 #### Antennas: `rx_antenna` and `tx_antenna`
 
@@ -528,6 +659,38 @@ aethersdr_rx_span:1,192000;       # set it
   the span. A span below a client's `iq_samplerate` therefore also lowers the
   IQ rate, and `iq_samplerate:` is sent again with the rate the frames now
   carry. It never goes above the radio's rate.
+
+#### Transmit power ceiling: `tx_power_max`
+
+Offered while the connected radio can transmit and has reported its maximum
+transmit power. Read only.
+
+```
+aethersdr_tx_power_max;           # read: aethersdr_tx_power_max:0,5;
+aethersdr_tx_power_max:0;         # the same, naming the transmitting receiver
+```
+
+- `aethersdr_tx_power_max:<trx>,<watts>;` is the radio's maximum transmit
+  power in whole watts, the value that `drive:` 100 stands for, sent for
+  `<trx>`, the receiver that transmits. It is the same ceiling AetherSDR shows
+  and publishes over MQTT as `max_power_level`: on a Flex, the radio's own
+  maximum power level (higher with a Power Genius XL or an Aurora); on an Icom
+  that AetherSDR has a power table for, the model's rated power for the band of
+  the transmit frequency; on a Hermes-Lite 2, `5`.
+- It is the radio's rating, not the drive setting and not a measurement. It
+  does not say the radio will transmit at the current frequency, and on a
+  Hermes-Lite 2 it ignores the TX route: with transmit on `RF1` it still reads
+  `5`.
+- There is one line, for the receiver that transmits. A read naming another
+  receiver is ignored, and so is a read with anything after the receiver.
+- The line is sent again when the value or the receiver changes: tuning into
+  a band with another ceiling, moving transmit to another receiver, or a
+  reconnect. Tuning within a band sends nothing. While no receiver transmits,
+  the line keeps naming the last one that did. If that receiver is closed,
+  the line moves to receiver 0.
+- A receive-only radio, such as an RTL-SDR, is not offered it, and neither is
+  a radio with no reported ceiling: one that has not reported it yet, or an
+  Icom without a power table.
 
 ## Known issues
 

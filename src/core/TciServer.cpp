@@ -3,10 +3,14 @@
 #include "core/backends/RadioCapabilities.h"
 #include "AppActivity.h"
 #include "TciProtocol.h"
+#include "TciHl2Extension.h"
+#include "TciTxPassbandExtension.h"
 #include "TciRxGainExtension.h"
 #include "core/backends/AutoRfGainControl.h"
 #include "TciAntennaExtension.h"
 #include "TciSpanExtension.h"
+#include "core/backends/IRadioBackend.h"
+#include "TciTxPowerExtension.h"
 #include "StreamStatus.h"
 #include "AudioEngine.h"
 #include "AppSettings.h"
@@ -99,6 +103,32 @@ void writeRecordingSetting(const QString& key, const QJsonValue& value)
     settings.save();
 }
 
+// The extension set's operator settings, one object (TciExtensions).
+constexpr const char* kExtensionSettingsKey = "TciExtensions";
+constexpr const char* kAllowHl2HardwareChanges = "allowHl2HardwareChanges";
+
+QJsonObject extensionSettings()
+{
+    return QJsonDocument::fromJson(AppSettings::instance()
+        .value(kExtensionSettingsKey, "{}").toString().toUtf8()).object();
+}
+
+void writeExtensionSetting(const QString& key, const QJsonValue& value)
+{
+    auto& settings = AppSettings::instance();
+    QJsonObject extensions = extensionSettings();
+    extensions.insert(key, value);
+    settings.setValue(kExtensionSettingsKey, QString::fromUtf8(
+        QJsonDocument(extensions).toJson(QJsonDocument::Compact)));
+    settings.save();
+}
+
+QString hl2ChangesOffRefusal()
+{
+    return QStringLiteral("TCI: a client's HL2 hardware change was refused; "
+                          "Allow TCI clients to change HL2 hardware is off.");
+}
+
 QString tciCommandName(const QString& message)
 {
     const QString trimmed = message.trimmed().toLower();
@@ -185,6 +215,8 @@ TciServer::TciServer(RadioModel* model, QObject* parent)
         .object();
     m_lineOutIncludeTx = recording.value("lineOutIncludeTx").toBool(false);
     m_lineOutPcAudioOffConsent = recording.value("lineOutPcAudioOffConsent").toBool(false);
+    m_hl2HardwareChangesAllowed
+        = extensionSettings().value(QLatin1String(kAllowHl2HardwareChanges)).toBool(false);
     if (m_model) { m_model->setLineOutPcAudioOffConsent(m_lineOutPcAudioOffConsent); }
     m_io = std::make_unique<TciIoWorker>();
     m_io->setLineOutIncludeTx(m_lineOutIncludeTx);
@@ -396,6 +428,7 @@ TciServer::TciServer(RadioModel* model, QObject* parent)
                 m_routingState.reset();
                 m_createdVfoBSlices.clear();
                 m_createdVfoBPans.clear();
+                dropOwedRoute();
                 m_pendingVfoBCreate.reset();
                 m_pendingTrxRequest.reset();
                 m_pendingRouteCommands.clear();
@@ -407,7 +440,19 @@ TciServer::TciServer(RadioModel* model, QObject* parent)
                 m_tciPttWantsAudio = false;
                 clearTciPttClient();
                 stopTxChrono();
+                // No message can be built while disconnected: park the
+                // hw_sensors timer; the connect below re-arms it.
+                m_hwSensorsTimer->stop();
                 return;
+            }
+            // Wake hw_sensors: due times kept while parked are in the past.
+            if (m_running.load(std::memory_order_acquire)) {
+                for (const auto& cs : m_clients) {
+                    if (cs.hwSensorsEnabled) {
+                        m_hwSensorsTimer->start(0);
+                        break;
+                    }
+                }
             }
             for (const auto& cs : m_clients) {
                 if (cs.audioEnabled) {
@@ -500,6 +545,10 @@ TciServer::TciServer(RadioModel* model, QObject* parent)
             }
             const bool removedTxRoute = sliceId == m_routingState.txSliceId();
             m_routingState.removeSlice(sliceId);
+            if (m_owedRouteFinish && (sliceId == m_owedRouteFinish->rxSliceId
+                                      || sliceId == m_owedRouteFinish->createdSliceId)) {
+                giveUpOwedRoute();   // the route is gone; a held confirmation is now true
+            }
             if (removedTxRoute && (m_tciPttRequestedOn || m_tciPttConfirmedOn)) {
                 abortTciPtt();
             }
@@ -522,6 +571,9 @@ TciServer::TciServer(RadioModel* model, QObject* parent)
                 QTimer::singleShot(500, this, [this]() {
                     if (m_model && !m_trxMap.trxHasLiveSlice(m_model, m_lastTxTrx)) {
                         m_lastTxTrx = 0;
+                        if (m_txPowerMaxNotice) {
+                            m_txPowerMaxNotice->queue();  // its line names this trx
+                        }
                     }
                 });
             }
@@ -654,6 +706,11 @@ TciServer::TciServer(RadioModel* model, QObject* parent)
     m_meterTimer = new QTimer(this);
     m_meterTimer->setInterval(200);
     connect(m_meterTimer, &QTimer::timeout, this, &TciServer::broadcastStatus);
+    m_hwSensorsTimer = new QTimer(this);
+    m_hwSensorsTimer->setSingleShot(true);
+    // A coarse timer may fire up to 5% early, miss the due time and re-arm.
+    m_hwSensorsTimer->setTimerType(Qt::PreciseTimer);
+    connect(m_hwSensorsTimer, &QTimer::timeout, this, &TciServer::serviceHwSensors);
 
     // Rate limiter for drive:/tune_drive: — see queuePowerBroadcast().
     m_powerRateTimer = new QTimer(this);
@@ -668,6 +725,25 @@ TciServer::TciServer(RadioModel* model, QObject* parent)
         m_powerRateTimer->start();
     });
 
+    registerTxPassbandGroup();
+
+    // Extension set, HL2 group: the same limiter for the filter board notice.
+    m_hl2FilterNotice = std::make_unique<TciExtensionNotice>(
+        this, kPowerRateLimitMs, [this] { return broadcastHl2FilterBoard(); });
+    m_hl2SetRateTimer = new QTimer(this);
+    m_hl2SetRateTimer->setSingleShot(true);
+    m_hl2SetRateTimer->setInterval(kPowerRateLimitMs);
+    connect(m_hl2SetRateTimer, &QTimer::timeout, this, &TciServer::flushHl2Set);
+    if (m_model) {
+        TransmitModel* tx = &m_model->transmitModel();
+        connect(tx, &TransmitModel::moxChanged, this, &TciServer::onHl2TransmitStateChanged);
+        connect(tx, &TransmitModel::transmittingChanged, this,
+                &TciServer::onHl2TransmitStateChanged);
+        connect(tx, &TransmitModel::tuneChanged, this, &TciServer::onHl2TransmitStateChanged);
+        connect(m_model, &RadioModel::radioTransmittingChanged, this,
+                &TciServer::onHl2TransmitStateChanged);
+    }
+    registerHl2Group();
     registerAntennaGroups();
 
     // Extension set, span: the same limiter as drive: for its notification,
@@ -716,6 +792,7 @@ TciServer::TciServer(RadioModel* model, QObject* parent)
     for (int ch = 1; ch <= 8; ++ch) { m_io->setRxGain(ch, m_rxChannelGain[ch - 1]); }
     // After the trx map is seeded and wired, which the gain lines name.
     registerRxGainGroups();
+    registerTxPowerMaxGroup();
 }
 
 TciServer::~TciServer()
@@ -751,6 +828,7 @@ bool TciServer::start(quint16 requestedPort)
 void TciServer::stopIo()
 {
     m_meterTimer->stop();
+    m_hwSensorsTimer->stop();
     m_daxReleaseTimer->stop();
     m_powerRateTimer->stop();
     m_pendingTrxRequest.reset();
@@ -1201,6 +1279,7 @@ QVector<TciClientInfo> TciServer::connectedClients() const
         info.iq           = !cs.iqReceivers.isEmpty();
         info.rxSensors    = cs.rxSensorsEnabled;
         info.txSensors    = cs.txSensorsEnabled;
+        info.hwSensors    = cs.hwSensorsEnabled;
         out.append(info);
     }
     return out;
@@ -1558,6 +1637,22 @@ void TciServer::onTextMessage(const QString& msg)
                                     .arg(client.txSensorsEnabled ? "true" : "false"));
             qCInfo(lcCat) << "TCI: tx_sensors" << (client.txSensorsEnabled ? "enabled" : "disabled");
             emit clientsChanged();
+            continue;
+        }
+        // §HW_SENSORS_ENABLE is unidirectional: no reply is defined.
+        if (trimmed.startsWith("hw_sensors_enable:")) {
+            const std::optional<TciProtocol::HwSensorsEnable> request =
+                TciProtocol::parseHwSensorsEnable(trimmed.mid(trimmed.indexOf(':') + 1));
+            if (request) {
+                client.hwSensorsEnabled = request->enabled;
+                client.hwSensorsIntervalMs = request->intervalMs;
+                client.hwSensorsDueAtMs = m_tciPttTelemetryClock.elapsed();
+                qCInfo(lcCat) << "TCI: hw_sensors"
+                              << (request->enabled ? "enabled" : "disabled")
+                              << request->intervalMs << "ms";
+                m_hwSensorsTimer->start(0);
+                emit clientsChanged();
+            }
             continue;
         }
         if (trimmed == QLatin1String("aethersdr_ext_enable")
@@ -1996,19 +2091,30 @@ void TciServer::tuneSliceAndConfirm(
 
 void TciServer::promoteTxSliceAndContinue(int sliceId, std::function<void(bool)> continuation)
 {
+    promoteTxSliceWithReply(sliceId,
+        [continuation = std::move(continuation)](bool selected, const RadioControlReply&) {
+            continuation(selected);
+        });
+}
+
+void TciServer::promoteTxSliceWithReply(int sliceId,
+    std::function<void(bool, const RadioControlReply&)> continuation)
+{
+    const RadioControlReply localRefusal{RadioControlReply::Kind::Refused, -1,
+                                         QStringLiteral("TX-slice selection refused")};
     if (!m_model) {
-        continuation(false);
+        continuation(false, localRefusal);
         return;
     }
     SliceModel* slice = m_model->slice(sliceId);
     if (!slice || !m_model->sliceOwnedByUs(sliceId)
         || modeIsReceiveOnly(m_model->backendCapabilities(), slice->mode())
         || !m_model->panTransmitInhibitReason(slice->panId()).isEmpty()) {
-        continuation(false);
+        continuation(false, localRefusal);
         return;
     }
     if (slice->isTxSlice()) {
-        continuation(true);
+        continuation(true, {RadioControlReply::Kind::Accepted, 0, {}});
         return;
     }
 
@@ -2024,13 +2130,13 @@ void TciServer::promoteTxSliceAndContinue(int sliceId, std::function<void(bool)>
             if (result.kind != RadioControlReply::Kind::Accepted) {
                 qCWarning(lcCat) << "TCI: TX-slice selection rejected"
                                  << result.message;
-                continuation(false);
+                continuation(false, result);
                 return;
             }
             continuation(self->m_model && original
                 && self->m_model->controlSessionCurrent(session)
                 && self->m_model->slice(original->sliceId()) == original
-                && TciProtocol::transmitPermitted(self->m_model, original));
+                && TciProtocol::transmitPermitted(self->m_model, original), result);
         }, session);
 }
 
@@ -2047,6 +2153,15 @@ void TciServer::createTxSliceForVfoB(TciClient* client,
     // Paired receiver/pan topologies create their receiver through the native
     // pan lifecycle. Independent creation uses the answered slice contract.
     if (!m_model->backendCapabilities().canCreateSlices) {
+        // VFO B is a transmit route. On a radio that cannot transmit its TX
+        // selection is always refused, so no receiver is opened for it only to
+        // be closed again: the operator's receivers stay as they are.
+        if (!m_model->backendCanTransmit()) {
+            reportVfoBRouteFailure(client, request,
+                QStringLiteral("cannot create VFO B: this radio cannot transmit"),
+                !routeConfirmation.isEmpty());
+            return;
+        }
         if (m_model->slices().size() >= m_model->maxSlices()) {
             reportVfoBRouteFailure(client, request,
                 QStringLiteral("cannot create VFO B: receiver capacity reached"),
@@ -2237,12 +2352,134 @@ void TciServer::reapCreatedVfoBSlice(int sliceId)
         m_model->removeCreatedSlice(m_createdVfoBSlices.take(sliceId));
         return;
     }
+    // The entry goes whether or not the pan closes. A keyed close of the TX
+    // pan is refused (#7553): that pan then stays open for the operator to
+    // close; TCI does not retry it. Asked first, so TCI's own reap raises no
+    // operator Notice for a close the operator did not ask for.
     const CreatedVfoBPan created = m_createdVfoBPans.take(sliceId);
     if (created.slice && created.pan && m_model->controlSessionCurrent(created.session)
         && m_model->slice(sliceId) == created.slice
         && m_model->panadapter(created.pan->panId()) == created.pan
-        && m_model->sliceOwnedByUs(sliceId)) {
+        && m_model->sliceOwnedByUs(sliceId)
+        && !m_model->keyedTxPanCloseRefused(created.pan->panId())) {
         m_model->removePanadapter(created.pan->panId());
+    }
+}
+
+namespace {
+bool refusedWhileKeyed(const RadioControlReply& reply)
+{
+    return reply.kind == RadioControlReply::Kind::Refused
+        && reply.code == RadioControlReply::kRefusedWhileKeyed;
+}
+constexpr int kOwedRouteRetryMs = 100;
+constexpr int kOwedRouteRetryLimit = 20;
+} // namespace
+
+void TciServer::oweRouteFinish(const OwedRouteFinish& owed)
+{
+    m_owedRouteFinish = owed;
+    // Kept until the finish has run: a trx:true meanwhile keys with a route
+    // that owns VFO B, not on an orphaned slice (#7589 note 2).
+    m_routingState.bindCreatedRoute(owed.rxSliceId, owed.createdSliceId);
+    if (!m_model || m_model->isRadioTransmitting()) {
+        m_owedRouteRetries = 0;   // the unkey edge's drain runs it
+        return;
+    }
+    // Refused as keyed while the model already reads unkeyed: no edge is coming
+    // to run it, so retry on a short timer, bounded (#7589 notes 3 and 4).
+    if (m_owedRouteRetries++ >= kOwedRouteRetryLimit) {
+        giveUpOwedRoute();
+        return;
+    }
+    if (!m_owedRouteRetryTimer) {
+        m_owedRouteRetryTimer = new QTimer(this);
+        m_owedRouteRetryTimer->setSingleShot(true);
+        connect(m_owedRouteRetryTimer, &QTimer::timeout, this, &TciServer::drainDeferredRoutingAndPtt);
+    }
+    m_owedRouteRetryTimer->start(kOwedRouteRetryMs);
+}
+
+void TciServer::startOwedRouteFinish()
+{
+    const OwedRouteFinish owed = *m_owedRouteFinish;
+    if (!m_model || !m_model->controlSessionCurrent(owed.session) || !owed.rx || !owed.created
+        || m_model->slice(owed.rxSliceId) != owed.rx || m_model->slice(owed.createdSliceId) != owed.created
+        || !m_routingState.ownsRoute() || m_routingState.rxSliceId() != owed.rxSliceId
+        || m_routingState.txSliceId() != owed.createdSliceId) {
+        giveUpOwedRoute();
+        return;
+    }
+    const quint64 transitionGeneration = beginRouteTransition();
+    QPointer<TciServer> self(this);
+    promoteTxSliceWithReply(owed.rxSliceId,
+        [self, owed, transitionGeneration](bool selected, const RadioControlReply& reply) {
+            if (!self || transitionGeneration != self->m_routeTransitionGeneration) {
+                return;
+            }
+            if (selected) {
+                self->dropOwedRoute();
+                if (self->m_model && self->m_model->slice(owed.createdSliceId) == owed.created) {
+                    self->reapCreatedVfoBSlice(owed.createdSliceId);
+                }
+                self->m_routingState.clearTciRoute();
+                if (owed.confirmation) {
+                    self->broadcast(*owed.confirmation);
+                }
+            } else if (refusedWhileKeyed(reply)) {
+                self->oweRouteFinish(owed);
+            } else {
+                self->giveUpOwedRoute();
+            }
+            self->finishRouteTransition(transitionGeneration);
+        });
+}
+
+void TciServer::dropOwedRoute()
+{
+    m_owedRouteFinish.reset();
+    m_owedRouteRetries = 0;
+    if (m_owedRouteRetryTimer) {
+        m_owedRouteRetryTimer->stop();
+    }
+}
+
+void TciServer::giveUpOwedRoute()
+{
+    if (!m_owedRouteFinish) {
+        return;
+    }
+    const OwedRouteFinish owed = *m_owedRouteFinish;
+    dropOwedRoute();
+    const bool routeKept = m_routingState.ownsRoute() && m_routingState.txSliceId() == owed.createdSliceId;
+    qCWarning(lcCat) << "TCI: owed VFO-B teardown not finished; its pan is left for the operator";
+    if (!owed.confirmation) {
+        if (routeKept) {
+            m_routingState.reset();   // a teardown ends its route, as a refused one always has
+        }
+        return;
+    }
+    // Never strand a held split:false (#7589 note 5): send it when it is now
+    // true, else the corrected state, TX still being on VFO B.
+    const bool stillSplit = routeKept && m_model && owed.created
+        && m_model->slice(owed.createdSliceId) == owed.created && owed.created->isTxSlice();
+    if (stillSplit) {
+        m_routingState.setSplitRequested(true);
+        broadcast(QStringLiteral("split_enable:%1,true;").arg(owed.trx));
+    } else {
+        broadcast(*owed.confirmation);
+    }
+}
+
+void TciServer::claimOwedRoute(int txSliceId, bool reassertsSplit)
+{
+    // A live client used the kept route during the over: it is in use, not
+    // owed. The route stays TciCreated, so its own end still reaps the pan
+    // (#7589 note 7). A held split:false is claimed only by a newer split:true:
+    // any other use of the route leaves that client's "end the route" standing.
+    if (m_owedRouteFinish && (!m_owedRouteFinish->confirmation || reassertsSplit)
+        && m_owedRouteFinish->createdSliceId == txSliceId) {
+        dropOwedRoute();
     }
 }
 
@@ -2333,6 +2570,7 @@ void TciServer::handleVfoRequest(TciClient* client, const TciProtocol::VfoReques
         return;
     }
     if (route.action == TciRoutingState::RouteAction::UseExisting) {
+        claimOwedRoute(route.txSliceId);
         tuneSliceAndConfirm(client, request.trx, 1, route.txSliceId, request.frequencyHz);
         return;
     }
@@ -2400,6 +2638,7 @@ void TciServer::handleSplitRequest(TciClient* client, const TciProtocol::SplitRe
         const TciRoutingState::RouteDecision route = m_routingState.resolveVfoB(
             rxSlice->sliceId(), routingEndpoints(client), /*vfoBEqualsRx=*/false);
         if (route.action == TciRoutingState::RouteAction::UseExisting) {
+            claimOwedRoute(route.txSliceId, /*reassertsSplit=*/true);
             broadcast(confirmation);
             return;
         }
@@ -2451,11 +2690,17 @@ void TciServer::handleSplitRequest(TciClient* client, const TciProtocol::SplitRe
         return;
     }
 
+    OwedRouteFinish owed{rxSlice->sliceId(), createdSliceId, rxSlice,
+                         createdSliceId >= 0 ? m_model->slice(createdSliceId) : nullptr,
+                         m_model->controlSession(), request.trx, confirmation};
+    // Deferred above while the model reads keyed, so no pre-check here: a
+    // backend still keyed says so in its refusal, and the finish is owed then.
     QPointer<TciServer> self(this);
     const quint64 transitionGeneration = beginRouteTransition();
-    promoteTxSliceAndContinue(
+    promoteTxSliceWithReply(
         rxSlice->sliceId(),
-        [self, confirmation, createdSliceId, transitionGeneration](bool selected) {
+        [self, confirmation, createdSliceId, owed, transitionGeneration](
+            bool selected, const RadioControlReply& reply) {
             if (!self) {
                 return;
             }
@@ -2466,6 +2711,11 @@ void TciServer::handleSplitRequest(TciClient* client, const TciProtocol::SplitRe
                 }
                 self->m_routingState.clearTciRoute();
                 self->broadcast(confirmation);
+            } else if (owed.created && refusedWhileKeyed(reply) && self->m_routingState.ownsRoute()
+                       && self->m_routingState.txSliceId() == createdSliceId) {
+                // Refused because the radio is keyed, whatever the model reads:
+                // finished after unkey, confirmation held until then (#7589).
+                self->oweRouteFinish(owed);
             }
             self->finishRouteTransition(transitionGeneration);
         });
@@ -2494,6 +2744,16 @@ void TciServer::drainDeferredRoutingAndPtt()
     if (m_routeTransitionInFlight || m_tciPttClient || m_tciPttCancelPending
         || radioIsTransmitting()) {
         return;
+    }
+    // An owed teardown finishes before any deferred command is replayed, so a
+    // replayed route is never moved back to VFO A after it (#7589 note 1).
+    if (m_owedRouteFinish) {
+        if (!(m_owedRouteRetryTimer && m_owedRouteRetryTimer->isActive())) {
+            startOwedRouteFinish();
+        }
+        if (m_owedRouteFinish || m_routeTransitionInFlight) {
+            return;
+        }
     }
 
     while (!m_routeTransitionInFlight && !m_tciPttClient && !m_tciPttCancelPending
@@ -2569,6 +2829,12 @@ void TciServer::retireTrxRequest(TciClient* client, const TxCoordinator::Request
     state->pttDaxPermit = DaxTxAudioPermit::blocked();
     state->pttWantsAudio = false;
     if (m_model) {
+        // Not a release of the time-out latch: a trx true captured before a
+        // time-out stop is refused here and must not reopen it. Callers retire
+        // a trx true that did not key, any request of a client no longer live
+        // (an off released in handleTrxRequest()), or, in the Icom unkey
+        // settle, the holder's own repeat, held only until the next unkey.
+        m_model->noteTxKeyDownRefused(request);
         m_model->requestProducerPttOff(request, wantsAudio ? TransmitModel::PttSource::Dax
                                                         : TransmitModel::PttSource::TciHardware);
     }
@@ -2591,6 +2857,12 @@ void TciServer::handleTrxRequest(TciClient* client, const TciProtocol::TrxReques
         txRequest = state->pttRequest;
         daxPermit = state->pttDaxPermit;
         wantsAudio = state->pttWantsAudio;
+        if (!request.transmitting && m_model) {
+            // The client's explicit off is its release of the time-out latch,
+            // whatever became of its request: refused, retired or deferred.
+            // TciIoWorker::captureTextInputs() captures no request for an off.
+            m_model->noteTxInputReleased(state->txProducer.request());
+        }
         if (!request.transmitting) {
             state->pttRequest = {};
             state->pttDaxPermit = DaxTxAudioPermit::blocked();
@@ -2646,6 +2918,9 @@ void TciServer::handleTrxRequest(TciClient* client, const TciProtocol::TrxReques
                         if (!state || !state->pttRequest.sameRequest(txRequest)
                             || !txRequest.valid() || !permit.permits() || !rxIdentity
                             || receiver->sliceForTrxStrict(receiver->effectiveTrx(requester, trx)) != rxIdentity) {
+                            if (receiver->m_model) {
+                                (void)receiver->m_model->noticeDaxTxKeyRefused(QStringLiteral("TCI"), true);
+                            }
                             refuse();
                             return;
                         }
@@ -2656,6 +2931,9 @@ void TciServer::handleTrxRequest(TciClient* client, const TciProtocol::TrxReques
                     });
                 if (preparing) { return; }
             }
+            // The client only gets trx:<n>,false. Tell the operator why when
+            // the cause is a deselected stream (#4640).
+            (void)m_model->noticeDaxTxKeyRefused(QStringLiteral("TCI"));
             refuse();
             return;
         }
@@ -2861,7 +3139,8 @@ void TciServer::handleTrxRequest(TciClient* client, const TciProtocol::TrxReques
     QPointer<TciServer> self(this);
     QPointer<TciClient> socket(client);
     promoteTxSliceAndContinue(txSliceId,
-        [self, socket, request, txRequest, wantsAudio, daxPermit, transitionGeneration, refuse](bool selected) {
+        [self, socket, request, txRequest, wantsAudio, daxPermit, transitionGeneration, refuse,
+            txSliceId](bool selected) {
         if (!self) {
             return;
         }
@@ -2929,6 +3208,8 @@ void TciServer::handleTrxRequest(TciClient* client, const TciProtocol::TrxReques
             if (self) { self->finishRouteTransition(transitionGeneration); }
             return;
         }
+        // Only an admitted key uses the kept route; a refused one leaves it owed.
+        self->claimOwedRoute(txSliceId);
         self->m_tciTxContext = std::move(media);
         if (self->m_tciPttConfirmedOn && wantsAudio) {
             self->startTxChrono(socket, request.trx);
@@ -3084,6 +3365,15 @@ void TciServer::setLineOutPcAudioOffConsent(bool enabled)
     if (m_model) { m_model->setLineOutPcAudioOffConsent(enabled); }
     updateLineOutCapture();
     emit lineOutPcAudioOffConsentChanged(enabled);
+}
+
+void TciServer::setHl2HardwareChangesAllowed(bool allowed)
+{
+    if (m_hl2HardwareChangesAllowed == allowed) { return; }
+    m_hl2HardwareChangesAllowed = allowed;
+    writeExtensionSetting(QString::fromLatin1(kAllowHl2HardwareChanges), allowed);
+    qCInfo(lcCat) << "TCI: HL2 hardware changes from clients" << (allowed ? "allowed" : "refused");
+    emit hl2HardwareChangesAllowedChanged(allowed);
 }
 
 void TciServer::syncLineOutClient(const ClientState& client)
@@ -3381,6 +3671,10 @@ void TciServer::wireSlice(int trx, SliceModel* slice)
         // leaves the cache pointing at the outgoing slice for the brief
         // band-change gap, which is the value drive should still use.
         if (tx) m_lastTxTrx = trx;
+        // The TX passband line names the TX trx, so a move re-sends it to
+        // enabled clients. Either edge can be the last one applied; the
+        // posted, rate-limited send reads the TX trx when it runs.
+        queueTxPassbandNotice();
         // Both edges of a TX move fire here, and a band change drops TX for
         // ~340 ms; publish once it has settled.
         QTimer::singleShot(kSplitSettleMs, this, [this] { publishMainSplit(); });
@@ -3854,13 +4148,461 @@ void TciServer::handleExtensionCommand(TciClient* ws, const QString& cmd)
     // Copied first: a handler that registers a group reallocates the registry
     // and would destroy itself mid-call. `group` is not used after this.
     const auto handle = group->handle;
+    m_extensionRequester = socket;
     const TciExtensionSet::Result result = handle(name, args);
+    m_extensionRequester.clear();
     if (ClientState* current = socket ? clientStateFor(socket) : nullptr) {
         sendExtensionText(*current, result.reply);
     }
     if (!result.broadcast.isEmpty()) {
         broadcastExtension(result.broadcast);
     }
+}
+
+namespace {
+
+QPair<int, bool> hl2FilterOf(const QVariantMap& hw)
+{
+    return {hw.value(QStringLiteral("filterBoard")).toInt(),
+            hw.value(QStringLiteral("n2adrHpf")).toBool()};
+}
+
+} // namespace
+
+// The setup page's check: the backend declares the `hl2` namespace. No family
+// name is compared.
+bool TciServer::hl2Offered() const
+{
+    return m_model && m_model->isConnected()
+        && m_model->backendDeclaresExtension(QString::fromLatin1(TciHl2Extension::kToken));
+}
+
+// The HL2 hardware group (RFC #7181). Everything goes through
+// invokeBackendExtension("hl2", ...) or the health snapshot, as the Radio
+// Setup page and the bridge do; nothing here keys the radio.
+void TciServer::registerHl2Group()
+{
+    TciExtensionSet::Group group;
+    group.token = QString::fromLatin1(TciHl2Extension::kToken);
+    group.commands = QStringList{QString::fromLatin1(TciHl2Extension::kFilterBoardCommand),
+                                 QString::fromLatin1(TciHl2Extension::kIoBoardCommand)};
+    group.offered = [this] { return hl2Offered(); };
+    group.stateLines = [this] { return hl2StateLines(); };
+    group.handle = [this](const QString& name, const QStringList& args) {
+        return handleHl2(name, args);
+    };
+    if (m_model) {
+        // The backend is replaced with the radio; follow it whenever the
+        // capabilities are published again.
+        connect(m_model, &RadioModel::capabilitiesChanged, this,
+                [this](bool, const RadioCapabilities&) { bindHl2Backend(); });
+    }
+    bindHl2Backend();
+    registerExtensionGroup(std::move(group));
+}
+
+void TciServer::bindHl2Backend()
+{
+    IRadioBackend* backend = m_model ? m_model->backend() : nullptr;
+    if (backend == m_hl2Backend.data() && (backend == nullptr || !m_hl2Connections.isEmpty())) {
+        return;
+    }
+    for (const QMetaObject::Connection& c : std::as_const(m_hl2Connections)) {
+        disconnect(c);
+    }
+    m_hl2Connections.clear();
+    // A read the old backend never answered is answered here, as unanswerable.
+    const auto pending = std::exchange(m_hl2IoBoardPending, {});
+    for (const QPointer<TciClient>& socket : pending) {
+        if (ClientState* client = socket ? clientStateFor(socket) : nullptr) {
+            sendExtensionText(*client, TciHl2Extension::ioBoardNoneLine());
+        }
+    }
+    m_hl2Backend = backend;
+    if (!backend) {
+        return;
+    }
+    m_hl2Connections << connect(backend, &IRadioBackend::extensionResult,
+                                this, &TciServer::onHl2ExtensionResult);
+    m_hl2Connections << connect(backend, &IRadioBackend::extensionError,
+                                this, &TciServer::onHl2ExtensionError);
+    m_hl2Connections << connect(backend, &IRadioBackend::extensionStatus,
+                                this, &TciServer::onHl2ExtensionStatus);
+}
+
+std::optional<QVariantMap> TciServer::hl2Hardware()
+{
+    IRadioBackend* backend = m_model ? m_model->backend() : nullptr;
+    if (!backend || !hl2Offered()) {
+        return std::nullopt;
+    }
+    // hw.get completes locally and answers synchronously, so the handler is
+    // armed before the invoke and dies with `guard` (SupportBundle's pattern).
+    const quint64 id = m_hl2NextRequestId++;
+    std::optional<QVariantMap> hw;
+    QObject guard;
+    connect(backend, &IRadioBackend::extensionResult, &guard,
+            [&hw, id](quint64 requestId, const QVariant& result) {
+                if (requestId == id) {
+                    hw = result.toMap();
+                }
+            });
+    m_model->invokeBackendExtension(QString::fromLatin1(TciHl2Extension::kToken),
+                                    QStringLiteral("hw.get"), id);
+    return hw;
+}
+
+QString TciServer::hl2FilterBoardLine()
+{
+    const std::optional<QVariantMap> hw = hl2Hardware();
+    return hw ? TciHl2Extension::filterBoardLine(*hw) : QString();
+}
+
+QStringList TciServer::hl2StateLines()
+{
+    QStringList lines;
+    // What an enabled client was sent is the baseline a later hw status is
+    // compared against, so a change that leaves the board alone sends nothing.
+    if (const std::optional<QVariantMap> hw = hl2Hardware()) {
+        if (const QString filter = TciHl2Extension::filterBoardLine(*hw); !filter.isEmpty()) {
+            lines << filter;
+            m_hl2LastFilter = hl2FilterOf(*hw);
+        }
+    }
+    return lines;
+}
+
+TciExtensionSet::Result TciServer::handleHl2(const QString& name, const QStringList& args)
+{
+    TciExtensionSet::Result result;
+    if (!hl2Offered()) {
+        return result;
+    }
+    const QString ns = QString::fromLatin1(TciHl2Extension::kToken);
+    if (name == QLatin1String(TciHl2Extension::kIoBoardCommand)) {
+        if (!args.isEmpty() || !m_extensionRequester) {
+            return result;
+        }
+        // An I2C round trip: answered to this client alone when the board
+        // replies, or with `none` on any error, the backend's own included.
+        bindHl2Backend();
+        const quint64 id = m_hl2NextRequestId++;
+        m_hl2IoBoardPending.insert(id, m_extensionRequester);
+        m_model->invokeBackendExtension(ns, QStringLiteral("ioboard.status"), id);
+        return result;
+    }
+    if (name != QLatin1String(TciHl2Extension::kFilterBoardCommand)) {
+        return result;
+    }
+    const std::optional<TciHl2Extension::FilterBoardRequest> request
+        = TciHl2Extension::parseFilterBoard(args);
+    const std::optional<QVariantMap> hw = request ? hl2Hardware() : std::nullopt;
+    if (!request || !hw) {
+        return result;
+    }
+    const QString current = TciHl2Extension::filterBoardLine(*hw);
+    if (!request->isSet) {
+        result.reply = current;
+        return result;
+    }
+    // Every set needs the operator's setting, a set that changes nothing too;
+    // reads do not. Refused like the keyed refusal below.
+    if (!m_hl2HardwareChangesAllowed) {
+        m_hl2SetPending.reset();
+        warnHl2SetRefused(hl2ChangesOffRefusal());
+        result.reply = current;
+        return result;
+    }
+    const int boardNow = hw->value(QStringLiteral("filterBoard")).toInt();
+    const bool hpfNow = hw->value(QStringLiteral("n2adrHpf")).toBool();
+    // The HPF is the setup page's checkbox, which is enabled only for a
+    // transmit-only board; with another board a set leaves it as it is.
+    const bool hpfApplies = request->board == TciHl2Extension::kBoardTxOnly;
+    const bool hpfWanted = hpfApplies ? request->hpf : hpfNow;
+    const bool adoptedAsAsked = hpfWanted == request->hpf;
+    // A board that is only the gateware's suggestion is not stored yet; a set
+    // naming it stores it, as the setup page's choice does.
+    const bool suggested = hw->value(QStringLiteral("filterBoardSuggested")).toBool();
+    // A set equal to what stands also replaces one still held in the window:
+    // the newest request is the one that counts.
+    if (request->board == boardNow && hpfWanted == hpfNow && !suggested) {
+        m_hl2SetPending.reset();
+        if (!adoptedAsAsked) {
+            result.reply = current;  // the HPF was not applied: say what stands
+        }
+        return result;
+    }
+    if (const QString refusal = hl2SetRefusal(); !refusal.isEmpty()) {
+        m_hl2SetPending.reset();  // the newest request is refused, so none applies
+        warnHl2SetRefused(refusal);
+        result.reply = current;
+        return result;
+    }
+    // hw.set with only these keys, partial by design, saved as from the page.
+    // Coalesced through the notice's window: the newest set inside it is the
+    // one applied, so a toggling client causes one save per window, not one
+    // per command.
+    QVariantMap fields{{QStringLiteral("filterBoard"), request->board}};
+    if (hpfApplies) {
+        fields.insert(QStringLiteral("n2adrHpf"), request->hpf);
+    }
+    m_hl2SetPending = fields;
+    m_hl2SetRequester = m_extensionRequester;
+    if (!m_hl2SetRateTimer->isActive()) {
+        flushHl2Set();
+    }
+    return result;
+}
+
+int TciServer::extensionTxTrx() const
+{
+    const int trx = m_trxMap.txSliceTrxOrNone(m_model);
+    return trx < 0 ? m_lastTxTrx : trx;
+}
+
+bool TciServer::txPassbandOffered() const
+{
+    return m_model
+        && TciTxPassbandExtension::offered(m_model->isConnected(),
+                                           m_model->backendCapabilities());
+}
+
+QString TciServer::txPassbandStateLine() const
+{
+    const TransmitModel& tx = m_model->transmitModel();
+    return TciTxPassbandExtension::stateLine(extensionTxTrx(), tx.txFilterLow(), tx.txFilterHigh());
+}
+
+// The TX passband group (RFC #7181). A set goes through
+// TransmitModel::setTxFilter(), the desktop control's path and clamps.
+void TciServer::registerTxPassbandGroup()
+{
+    TciExtensionSet::Group group;
+    group.token = QString::fromLatin1(TciTxPassbandExtension::kToken);
+    group.commands = QStringList{QString::fromLatin1(TciTxPassbandExtension::kCommand)};
+    group.offered = [this] { return txPassbandOffered(); };
+    group.stateLines = [this] { return QStringList{txPassbandStateLine()}; };
+    group.handle = [this](const QString&, const QStringList& args) {
+        return handleTxPassband(args);
+    };
+    registerExtensionGroup(std::move(group));
+    // Posted, so a ClientEq drag step (low, then high) goes out as one pair,
+    // then rate-limited like drive:.
+    m_txPassbandNotice = std::make_unique<TciExtensionNotice>(
+        this, kPowerRateLimitMs, [this] { return broadcastTxPassband(); });
+    if (m_model) {
+        connect(&m_model->transmitModel(), &TransmitModel::txFilterCutoffChanged,
+                this, [this](int, int) { queueTxPassbandNotice(); });
+    }
+}
+
+TciExtensionSet::Result TciServer::handleTxPassband(const QStringList& args)
+{
+    const std::optional<TciTxPassbandExtension::Request> request
+        = TciTxPassbandExtension::parse(args);
+    if (!request || request->trx != extensionTxTrx() || !txPassbandOffered()) {
+        return {};
+    }
+    TciExtensionSet::Result result;
+    if (!request->isSet) {
+        result.reply = txPassbandStateLine();
+        return result;
+    }
+    TransmitModel& tx = m_model->transmitModel();
+    const auto wanted = TciTxPassbandExtension::normalise(
+        request->lowHz, request->highHz, m_model->backendCapabilities());
+    const int lowBefore = tx.txFilterLow();
+    const int highBefore = tx.txFilterHigh();
+    tx.setTxFilter(wanted.lowHz, wanted.highHz);
+    // A change is notified to every enabled client. A clamp that changed
+    // nothing still tells the requester what was applied.
+    const bool changed = tx.txFilterLow() != lowBefore || tx.txFilterHigh() != highBefore;
+    const bool clamped = tx.txFilterLow() != request->lowHz || tx.txFilterHigh() != request->highHz;
+    if (!changed && clamped) {
+        result.reply = txPassbandStateLine();
+    }
+    return result;
+}
+
+// Why a filter board set cannot be applied now, or empty. Read again when a
+// held set is applied, since the radio may have keyed in between.
+QString TciServer::hl2SetRefusal() const
+{
+    if (!m_hl2HardwareChangesAllowed) {
+        return hl2ChangesOffRefusal();  // turned off while a set was held
+    }
+    // Refused while keyed: the J16 outputs switch the filter relays, and the
+    // transmit byte would change under the carrier. The setup page has no
+    // such refusal; this one is the TCI set's own (RFC #7181 appendix). The
+    // HL2 transmit tail, which none of these sources sees, is refused by the
+    // backend (refuseWhileTransmitting, flushHl2Set()).
+    if (extensionKeyed()) {
+        return QStringLiteral("TCI: the HL2 filter board cannot change while transmitting; "
+                              "it stays as set.");
+    }
+    if (m_model->settingsScope().radioId().isEmpty()) {
+        // The setup page dims these controls without a radio identity, since
+        // the setting is stored against it.
+        return QStringLiteral("TCI: the HL2 filter board cannot change before the radio "
+                              "has an identity to store it against.");
+    }
+    return {};
+}
+
+// Warned and shown to the operator once per transmit state, repeats logged at
+// debug, so a client repeating a refused set neither floods the log nor keeps
+// the status bar from clearing. The latch clears on any key or unkey
+// (onHl2TransmitStateChanged) and on a set that is applied.
+void TciServer::warnHl2SetRefused(const QString& refusal)
+{
+    if (m_hl2RefusalWarned.contains(refusal)) {
+        qCDebug(lcCat).noquote() << refusal;
+        return;
+    }
+    qCWarning(lcCat).noquote() << refusal;
+    m_hl2RefusalWarned.insert(refusal);
+    emit m_model->configurationWarning(refusal);
+}
+
+void TciServer::onHl2TransmitStateChanged()
+{
+    m_hl2RefusalWarned.clear();
+}
+
+void TciServer::flushHl2Set()
+{
+    if (!m_hl2SetPending) {
+        return;
+    }
+    const QVariantMap fields = *std::exchange(m_hl2SetPending, std::nullopt);
+    const QPointer<TciClient> requester = std::exchange(m_hl2SetRequester, nullptr);
+    IRadioBackend* backend = m_model ? m_model->backend() : nullptr;
+    if (!backend || !hl2Offered()) {
+        return;
+    }
+    // The sender is answered with what stands, as for a refusal on arrival.
+    const auto answerRefused = [this, &requester](const QString& why) {
+        warnHl2SetRefused(why);
+        if (ClientState* client = requester ? clientStateFor(requester) : nullptr) {
+            sendExtensionText(*client, hl2FilterBoardLine());
+        }
+    };
+    if (const QString refusal = hl2SetRefusal(); !refusal.isEmpty()) {
+        answerRefused(refusal);
+        return;
+    }
+    // The backend refuses it during the transmit tail too, the rule its
+    // transmit output change follows. hw.set answers synchronously.
+    QVariantMap request = fields;
+    request.insert(QStringLiteral("refuseWhileTransmitting"), true);
+    const quint64 id = m_hl2NextRequestId++;
+    bool refused = false;
+    {
+        QObject guard;
+        connect(backend, &IRadioBackend::extensionError, &guard,
+                [&refused, id](quint64 requestId, const QString&) {
+                    if (requestId == id) {
+                        refused = true;
+                    }
+                });
+        m_model->invokeBackendExtension(QString::fromLatin1(TciHl2Extension::kToken),
+                                        QStringLiteral("hw.set"), id, request);
+    }
+    if (refused) {
+        answerRefused(QStringLiteral("TCI: the HL2 filter board cannot change while the "
+                                     "radio is transmitting or its transmit tail is still "
+                                     "on the air; it stays as set."));
+        return;
+    }
+    m_hl2RefusalWarned.clear();
+    m_hl2SetRateTimer->start();
+    // The answer is the notice, to every enabled client, with what the
+    // backend adopted.
+    queueHl2FilterNotice();
+}
+
+void TciServer::onHl2ExtensionResult(quint64 requestId, const QVariant& result)
+{
+    const auto it = m_hl2IoBoardPending.constFind(requestId);
+    if (it == m_hl2IoBoardPending.constEnd()) {
+        return;
+    }
+    const QPointer<TciClient> socket = it.value();
+    m_hl2IoBoardPending.erase(it);
+    if (ClientState* client = socket ? clientStateFor(socket) : nullptr) {
+        sendExtensionText(*client, TciHl2Extension::ioBoardLine(result.toMap()));
+    }
+}
+
+void TciServer::onHl2ExtensionError(quint64 requestId, const QString& reason)
+{
+    const auto it = m_hl2IoBoardPending.constFind(requestId);
+    if (it == m_hl2IoBoardPending.constEnd()) {
+        return;
+    }
+    const QPointer<TciClient> socket = it.value();
+    m_hl2IoBoardPending.erase(it);
+    qCDebug(lcCat).noquote() << "TCI: IO board status:" << reason;
+    if (ClientState* client = socket ? clientStateFor(socket) : nullptr) {
+        sendExtensionText(*client, TciHl2Extension::ioBoardNoneLine());
+    }
+}
+
+// After any hw.set, from the setup page too: a moved board or HPF is notified.
+void TciServer::onHl2ExtensionStatus(const QString& ns, const QString& kind,
+                                     const QVariantMap& fields)
+{
+    if (ns != QLatin1String(TciHl2Extension::kToken) || kind != QLatin1String("hw")) {
+        return;
+    }
+    const QPair<int, bool> filter = hl2FilterOf(fields);
+    const bool moved = !m_hl2LastFilter || *m_hl2LastFilter != filter;
+    m_hl2LastFilter = filter;
+    if (moved && m_hl2SetPending) {
+        // The board moved elsewhere (the setup page) after a TCI set was held:
+        // the operator's change is newer, so the held set is dropped. The
+        // notice below tells the client what stands. A TCI set's own status
+        // finds nothing held: flushHl2Set() took the set before its hw.set.
+        m_hl2SetPending.reset();
+        m_hl2SetRequester = nullptr;
+    }
+    if (moved) {
+        queueHl2FilterNotice();
+    }
+}
+
+void TciServer::queueHl2FilterNotice()
+{
+    m_hl2FilterNotice->queue();
+}
+
+bool TciServer::broadcastHl2FilterBoard()
+{
+    if (!anyExtensionClient() || !hl2Offered()) {
+        return false;
+    }
+    const QString line = hl2FilterBoardLine();
+    if (line.isEmpty()) {
+        return false;
+    }
+    broadcastExtension(line);
+    return true;
+}
+
+void TciServer::queueTxPassbandNotice()
+{
+    m_txPassbandNotice->queue();
+}
+
+bool TciServer::broadcastTxPassband()
+{
+    const bool anyEnabled = std::any_of(m_clients.cbegin(), m_clients.cend(),
+        [](const ClientState& client) { return client.extensionsEnabled; });
+    if (!anyEnabled || !txPassbandOffered()) {
+        return false;
+    }
+    broadcastExtension(txPassbandStateLine());
+    return true;
 }
 
 bool TciServer::anyExtensionClient() const
@@ -4723,6 +5465,124 @@ bool TciServer::broadcastSpan()
     return true;
 }
 
+// ── Extension set: transmit ceiling ─────────────────────────────────────────
+// Read only: TransmitModel::maxPowerLevel(), the value MQTT publishes as
+// max_power_level, named for the TX trx the way tx_filter_band names it.
+void TciServer::registerTxPowerMaxGroup()
+{
+    m_txPowerMaxNotice = std::make_unique<TciExtensionNotice>(
+        this, kPowerRateLimitMs, [this] { return broadcastTxPowerMax(); });
+    TciExtensionSet::Group group;
+    group.token = QString::fromLatin1(TciTxPowerExtension::kToken);
+    group.commands = QStringList{QString::fromLatin1(TciTxPowerExtension::kCommand)};
+    group.offered = [this] { return txPowerMaxOffered(); };
+    group.stateLines = [this] {
+        const QString line = txPowerMaxLine(currentTxPowerMax());
+        return line.isEmpty() ? QStringList{} : QStringList{line};
+    };
+    group.handle = [this](const QString&, const QStringList& args) {
+        return handleTxPowerMax(args);
+    };
+    group.resent = [this] { m_txPowerMaxAnnounced = currentTxPowerMax(); };
+    registerExtensionGroup(std::move(group));
+    if (!m_model) {
+        return;
+    }
+    m_txPowerMaxAnnounced = currentTxPowerMax();
+    connect(m_model, &RadioModel::capabilitiesChanged, this,
+            [this](bool, const RadioCapabilities&) { m_txPowerMaxNotice->queue(); });
+    // The value, and its latch: a first report equal to the default moves only
+    // the latch, and that edge is powerProvenanceChanged.
+    const TransmitModel* tx = &m_model->transmitModel();
+    connect(tx, &TransmitModel::maxPowerLevelChanged, this,
+            [this](int) { m_txPowerMaxNotice->queue(); });
+    connect(tx, &TransmitModel::powerProvenanceChanged, this,
+            [this] { m_txPowerMaxNotice->queue(); });
+    // The line names the TX trx. A reconnect's reclaim binds slices on the
+    // occupancy edge alone, without sliceAdded.
+    connect(m_model, &RadioModel::sliceAdded, this, [this](SliceModel* slice) {
+        wireTxPowerMaxSlice(slice);
+        m_txPowerMaxNotice->queue();
+    });
+    connect(m_model, &RadioModel::sliceRemoved, this,
+            [this](int) { m_txPowerMaxNotice->queue(); });
+    connect(m_model, &RadioModel::slotOccupancyChanged, this,
+            [this](int) { m_txPowerMaxNotice->queue(); });
+    for (SliceModel* slice : m_model->slices()) {
+        wireTxPowerMaxSlice(slice);
+    }
+}
+
+void TciServer::wireTxPowerMaxSlice(SliceModel* slice)
+{
+    if (!slice) {
+        return;
+    }
+    // A band change drops TX for ~340 ms; look once it has settled.
+    connect(slice, &SliceModel::txSliceChanged, this, [this](bool) {
+        QTimer::singleShot(kSplitSettleMs, this, [this] { m_txPowerMaxNotice->queue(); });
+    });
+}
+
+TciServer::TxPowerMax TciServer::currentTxPowerMax() const
+{
+    TxPowerMax state;
+    if (!m_model) {
+        return state;
+    }
+    // canTransmit is read live: another group's handler on the same capability
+    // edge can announce the set before this group's handler has run.
+    const TransmitModel& tx = m_model->transmitModel();
+    if (TciTxPowerExtension::offered(m_model->isConnected(),
+                                     m_model->backendCapabilities().canTransmit,
+                                     tx.haveMaxPowerLevel(), tx.maxPowerLevel())) {
+        state.trx = extensionTxTrx();
+        state.watts = tx.maxPowerLevel();
+    }
+    return state;
+}
+
+bool TciServer::txPowerMaxOffered() const
+{
+    return currentTxPowerMax().trx >= 0;
+}
+
+QString TciServer::txPowerMaxLine(const TxPowerMax& state) const
+{
+    return state.trx < 0 ? QString() : TciTxPowerExtension::line(state.trx, state.watts);
+}
+
+TciExtensionSet::Result TciServer::handleTxPowerMax(const QStringList& args)
+{
+    TciExtensionSet::Result result;
+    const std::optional<int> trx = TciTxPowerExtension::parseRead(args);
+    const TxPowerMax current = currentTxPowerMax();
+    if (trx && current.trx >= 0 && (*trx < 0 || *trx == current.trx)) {
+        result.reply = txPowerMaxLine(current);
+    }
+    return result;
+}
+
+// A gate edge (connection, canTransmit, the latch) re-announces the set, which
+// carries the state or its absence; otherwise one line when value or trx moved.
+bool TciServer::broadcastTxPowerMax()
+{
+    const TxPowerMax current = currentTxPowerMax();
+    if (!anyExtensionClient()) {
+        m_txPowerMaxAnnounced = current;
+        return false;
+    }
+    if (announceExtensionSet() || current == m_txPowerMaxAnnounced) {
+        return false;
+    }
+    m_txPowerMaxAnnounced = current;
+    if (current.trx < 0) {
+        return false;
+    }
+    broadcastExtension(txPowerMaxLine(current));
+    return true;
+}
+
 void TciServer::broadcastBinary(const QByteArray& data)
 {
     for (auto& cs : m_clients) {
@@ -5163,17 +6023,32 @@ void TciServer::teardownTciRoute()
     const bool removeCreated = m_routingState.owner() == TciRoutingState::TxRouteOwner::TciCreated;
     const QPointer<SliceModel> originalTx(m_model->slice(txSliceId));
     const RadioControlSession session = m_model->controlSession();
+    dropOwedRoute();   // this teardown decides afresh
     m_routingState.reset();
 
     if (rxSliceId < 0 || !m_model->slice(rxSliceId)) {
         return;
     }
+    const OwedRouteFinish owed{rxSliceId, txSliceId, m_model->slice(rxSliceId), originalTx, session, 0, {}};
+    if (removeCreated && originalTx && m_model->keyedTxSliceChangeRefused(rxSliceId)) {
+        // Asked first: TX can't move back while keyed, and asking would raise
+        // the operator's refusal Notice for a move TCI made (#7589 note 6).
+        oweRouteFinish(owed);
+        return;
+    }
     QPointer<TciServer> self(this);
-    promoteTxSliceAndContinue(rxSliceId, [self, txSliceId, removeCreated, originalTx, session](bool selected) {
-        if (self && selected && removeCreated && self->m_model && originalTx
-            && self->m_model->controlSessionCurrent(session)
-            && self->m_model->slice(txSliceId) == originalTx) {
+    promoteTxSliceWithReply(rxSliceId,
+        [self, txSliceId, removeCreated, originalTx, session, owed](bool selected, const RadioControlReply& reply) {
+        if (!self || !removeCreated || !self->m_model || !originalTx
+            || !self->m_model->controlSessionCurrent(session)
+            || self->m_model->slice(txSliceId) != originalTx) {
+            return;
+        }
+        if (selected) {
             self->reapCreatedVfoBSlice(txSliceId);
+        } else if (refusedWhileKeyed(reply) && self->m_routingState.owner() == TciRoutingState::TxRouteOwner::None
+                   && self->m_routingState.txSliceId() < 0) {
+            self->oweRouteFinish(owed);   // decided from the refusal itself (#7589 note 4)
         }
     });
 }
@@ -5245,6 +6120,41 @@ void TciServer::broadcastStatus()
                     .arg(m_cachedAlc, 0, 'f', 1);
             sendClientText(cs.socket, message);
         }
+    }
+}
+
+void TciServer::serviceHwSensors()
+{
+    // Disconnected: park until connectionStateChanged(true) re-arms.
+    if (!m_model || !m_model->isConnected()) {
+        m_hwSensorsTimer->stop();
+        return;
+    }
+    const qint64 now = m_tciPttTelemetryClock.elapsed();
+    std::optional<QString> message;
+    bool built = false;
+    qint64 nextDue = -1;
+    for (ClientState& cs : m_clients) {
+        if (!cs.hwSensorsEnabled) {
+            continue;
+        }
+        if (cs.hwSensorsDueAtMs <= now) {
+            if (!built) {
+                built = true;
+                message = TciProtocol::hwSensorsMessage(TciProtocol::hwSensorReadings(
+                    m_model->backendCapabilities(), m_model->meterModel(), m_model->family()));
+            }
+            if (message) {
+                sendClientText(cs.socket, *message);
+            }
+            cs.hwSensorsDueAtMs = now + cs.hwSensorsIntervalMs;
+        }
+        nextDue = nextDue < 0 ? cs.hwSensorsDueAtMs : std::min(nextDue, cs.hwSensorsDueAtMs);
+    }
+    if (nextDue >= 0 && m_running.load(std::memory_order_acquire)) {
+        m_hwSensorsTimer->start(static_cast<int>(std::max<qint64>(0, nextDue - now)));
+    } else {
+        m_hwSensorsTimer->stop();
     }
 }
 

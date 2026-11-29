@@ -7,7 +7,7 @@ if(POLICY CMP0156)
     cmake_policy(SET CMP0156 NEW)
 endif()
 
-project(AetherSDR VERSION 26.11.3 LANGUAGES C CXX)
+project(AetherSDR VERSION 26.11.4 LANGUAGES C CXX)
 
 if(IOS)
     include(cmake/AetherIOS.cmake)
@@ -911,6 +911,7 @@ set(CORE_SOURCES
     src/core/control/ControlCredentials.cpp   # explicit credential identity, not TX grants
     src/core/control/ControlPairing.cpp  # aetherd remote clients: pairing (aetherd-remote-clients.md)
     src/core/control/VaultPairingIssuer.cpp  # aetherd remote clients: paired credentials into the vault
+    src/core/control/DiscoveryResponder.cpp  # aetherd remote clients: LAN advertisement (aetherd-remote-backend.md §1)
     src/core/control/ControlCredentialVault.cpp # OS-vault-only, explicit provisioning composition
     src/core/control/ControlCredentialProvisioner.cpp
     src/core/control/ControlInputPump.cpp     # bounded input turns and terminal authority lifetime
@@ -922,6 +923,7 @@ set(CORE_SOURCES
     src/core/control/RadioConnectionTarget.h  # socket-free connection intent seam
     src/core/backends/ModelRadioConnectionTarget.cpp # native translation and lifecycle
     src/core/control/RadioResourceAdapter.cpp # normalized model resources
+    src/core/control/AppControlHost.cpp # the app serving the local endpoint (--control-socket)
     src/core/control/RadioTelemetryAdapter.cpp # bounded read-only telemetry
     src/core/control/ModelSliceFrequencyTarget.cpp # validated non-keying intents
     src/core/control/ModelReceiveControlTarget.cpp # typed receive operations
@@ -933,6 +935,9 @@ set(CORE_SOURCES
     src/core/backends/flex/FlexReceiveData.cpp
     src/core/backends/flex/FlexBackend_ReceiveData.cpp
     src/core/backends/flex/FlexDisplayStatus.cpp
+    src/core/backends/flex/FlexLanSession.cpp
+    src/core/backends/flex/FlexCommandSession.cpp
+    src/core/backends/flex/FlexBackend_Commands.cpp
     src/core/backends/flex/FlexBackend.cpp   # aetherd RFC step 2.2 (§5.5)
     src/core/backends/flex/FlexRadioStatus.cpp
     src/core/backends/flex/FlexCwControls.cpp
@@ -1016,6 +1021,13 @@ set(CORE_SOURCES
     src/core/backends/icom/IcomCivBackend_DualReceiver.cpp
     src/core/backends/icom/IcomSettings.cpp  # owned config, "Icom" root key (Principle V)
     src/core/backends/icom/IcomCredentials.cpp # password -> keychain, NEVER settings
+    # Remote aetherd engines (family "aetherd", docs/aetherd-remote-backend.md):
+    # the socket-free pieces build everywhere; the backend needs Qt WebSockets.
+    src/core/backends/aetherd/RemoteEngineCredentials.cpp
+    src/core/backends/aetherd/RemoteEngineMapping.cpp
+    src/core/backends/aetherd/RemoteEngineScheduler.cpp
+    src/core/backends/aetherd/RemoteEngineStore.cpp      # paired engines: settings + keychain token
+    src/core/backends/aetherd/RemoteEngineDiscovery.cpp  # AETHERD-DISCOVER 1 on UDP 4996
     src/core/dsp/FftwPlannerLock.cpp # the one process-global FFTW planner lock (#5895)
     src/core/dsp/SpectralEnvelope.cpp # FFT De-comb (cepstral true envelope)
     src/core/dsp/WdspChannel.cpp
@@ -1029,6 +1041,8 @@ set(CORE_SOURCES
     src/core/RtlSliceSettings.cpp   # RFC #5468 persistence foundation
     src/core/RtlDeviceSettings.cpp  # accepted per-device calibration and IQ controls
     src/core/GpuSelector.cpp
+    src/core/FatalSignalRelease.cpp   # termination signals release the radio, any family
+    src/core/HostTransmitPolicy.cpp   # whether this process offers host-keyed transmit
     src/core/QtAudioBackendGuard.cpp  # pre-QApplication: keeps Qt 6.12 off a crashing PipeWire backend
     src/core/AgcTCalibrator.cpp
     src/core/AdaptiveFilterEngine.cpp
@@ -1084,6 +1098,10 @@ set(CORE_SOURCES
     src/core/TxOffDelaySettings.cpp
     src/core/Ctr2RelaySettings.cpp
     src/core/GreenHeronProtocol.cpp
+    src/core/MicrohamTrioProtocol.cpp
+    src/core/MicrohamTrioWebSocket.cpp
+    src/core/MicrohamTrioSession.cpp
+    src/core/MicrohamTrioTcpTransport.cpp
     src/core/PacketLossConcealment.cpp
     src/core/PerfTelemetry.cpp
     src/core/MemoryTelemetry.cpp
@@ -1158,10 +1176,13 @@ set(CORE_SOURCES
     src/core/TciProtocol.cpp
     src/core/TciRoutingState.cpp
     src/core/TciExtensionSet.cpp
+    src/core/TciHl2Extension.cpp
     src/core/TciExtensionNotice.cpp
+    src/core/TciTxPassbandExtension.cpp
     src/core/TciRxGainExtension.cpp
     src/core/TciAntennaExtension.cpp
     src/core/TciSpanExtension.cpp
+    src/core/TciTxPowerExtension.cpp
     src/core/RadioCertification.cpp
     src/core/TciTrxMap.cpp
     src/core/MqttClient.cpp
@@ -1190,6 +1211,7 @@ set(CORE_SOURCES
     src/core/VkampConnection.cpp
     src/core/Kpa1500Protocol.cpp
     src/core/Kpa1500Connection.cpp
+    src/core/Kpa1500Discovery.cpp
     src/core/RfkitProtocol.cpp
     src/core/RfkitConnection.cpp
     src/core/LpMeterProtocol.cpp
@@ -1202,8 +1224,11 @@ set(CORE_SOURCES
     src/core/RadioHealthClient.cpp    # radio health agent readout (tools/radio-health)
     src/core/GpsdSkyClient.cpp        # AetherGPS sky view: gpsd on the radio (tools/aether-gps)
     src/core/AetherGpsPackage.cpp     # the bundled AetherGPS packages and their pins
+    src/core/RadioAgentClient.cpp     # shared client + spot feed for the receivers below
     src/core/WsprAgent.cpp            # WSPR receiver on the radio (tools/wspr-agent)
     src/core/WsprAgentClient.cpp
+    src/core/Ft8Agent.cpp             # FT8 receiver on the radio (tools/ft8-agent), RFC #7114
+    src/core/Ft8AgentClient.cpp
     src/core/TailnetLinkTelemetry.cpp   # link telemetry from the shim, for Network Diagnostics
     src/core/WaveformUploadState.cpp
     src/core/LegacyWaveformPackage.cpp
@@ -1252,6 +1277,7 @@ set(CORE_SOURCES
     src/core/SpectrogramBuffer.cpp
     src/core/SignalClassifier.cpp
     src/core/Resampler.cpp
+    src/core/ReceiverAudioMixer.cpp
     src/core/NvidiaAfxFilter.cpp
     src/core/NvidiaAfxPack.cpp
     src/core/DeepFilterFilter.cpp
@@ -1268,6 +1294,7 @@ set(CORE_SOURCES
     src/core/SystemInventory.cpp
     src/core/DeviceDiagnostics.cpp
     src/core/SerialPortController.cpp
+    src/core/SerialOpenError.cpp
     src/core/FlexControlManager.cpp
     src/core/OpusCodec.cpp
     src/core/CtyDatParser.cpp
@@ -1296,6 +1323,12 @@ set(CORE_SOURCES
     src/core/tnc/KissFraming.cpp
     src/core/tnc/KissTncServer.cpp
     src/core/tnc/TncTerminal.cpp
+    src/core/hfgateway/ModemHostProtocol.cpp
+    src/core/hfgateway/ModemHostSession.cpp
+    src/core/hfgateway/ModemHostClient.cpp
+    src/core/hfgateway/HfGatewayConfig.cpp
+    src/core/hfgateway/HfGatewaySettings.cpp
+    src/models/HfGatewayModemModel.cpp
     src/core/pms/PmsMailbox.cpp
     src/core/aprs/AprsPacket.cpp
     src/core/aprs/AprsStationList.cpp
@@ -1359,7 +1392,10 @@ set(MODEL_SOURCES
     src/models/RadioModel_PanControls.cpp
     src/models/RadioModel_AudioControls.cpp
     src/models/RadioModel_TxCoordinator.cpp
+    src/models/RadioModel_TxTimeout.cpp
+    src/models/TxTimeoutGuard.cpp
     src/models/HostCwTextKeyer.cpp
+    src/models/HostCwTextEngine.cpp
     src/models/TxController.cpp
     src/models/DeclaredBands.cpp
     src/models/MonitorAudioRouter.cpp
@@ -1393,6 +1429,8 @@ set(MODEL_SOURCES
     src/models/XvtrPolicy.cpp
     src/models/AntennaGeniusModel.cpp
     src/models/GreenHeronModel.cpp
+    src/models/MicrohamTrioModel.cpp
+    src/models/MicrohamTrioRadioLink.cpp
     src/models/AetherClockModel.cpp
     src/models/Ctr2ProxyModel.cpp
     src/models/FirmwareInstallModel.cpp
@@ -1416,6 +1454,7 @@ set(GUI_SOURCES
     src/gui/MainWindow_Shortcuts.cpp
     src/gui/MainWindow_ControlActions.cpp
     src/gui/ControlActionRegistry.cpp
+    src/gui/ShortcutTooltips.cpp
     src/gui/MainWindow_DigitalModes.cpp
     src/gui/MainWindow_Spots.cpp
     src/gui/MainWindow_SwrSweep.cpp
@@ -1460,6 +1499,7 @@ set(GUI_SOURCES
     src/gui/ConnectedStationsDialog.cpp
     src/gui/PanadapterMessageOverlay.cpp
     src/gui/PanadapterMessageOverlay.h
+    src/gui/AgentControlBadge.h
     src/gui/StatusBarMessageOverlay.h
     src/gui/PanadapterRenderScheduler.cpp
     src/gui/WindowRepaintScheduler.cpp
@@ -1492,6 +1532,7 @@ set(GUI_SOURCES
     src/gui/DStarAccessibility.cpp
     src/gui/DStarModemPage.cpp
     src/gui/Data2gMonitorPage.cpp
+    src/gui/HfGatewayPage.cpp
     src/gui/AprsMessagesDialog.cpp
     src/gui/AprsSymbolIcons.cpp
     src/gui/FlexControlDialog.cpp
@@ -1518,6 +1559,7 @@ set(GUI_SOURCES
     src/gui/WaveformEnvironmentDialog.cpp
     src/gui/TailnetShimDialog.cpp
     src/gui/WsprConfigureWindow.cpp
+    src/gui/Ft8ConfigureWindow.cpp
     src/gui/QrCodeImage.cpp
     src/gui/ClientRxDspApplet.cpp
     src/gui/DragValuePopup.cpp
@@ -3143,6 +3185,8 @@ if(Qt6WebSockets_FOUND)
     target_sources(aethercore PRIVATE
         src/core/FreeDvClient.cpp
         src/core/control/RemoteControlServer.cpp  # aetherd network listener (aetherd-remote-clients.md)
+        src/core/backends/aetherd/RemoteEngineBackend.cpp  # family "aetherd" (aetherd-remote-backend.md)
+        src/core/backends/aetherd/RemoteEnginePairing.cpp  # pairing.complete over wss://, code-pinned
     )
     target_sources(AetherSDR PRIVATE
         src/gui/FreeDvReporterDialog.cpp
