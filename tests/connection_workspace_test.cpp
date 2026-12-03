@@ -480,14 +480,21 @@ int main(int argc, char** argv)
         check("Selected radio heading is outside and above the card", group->title().isEmpty()
             && heading->mapTo(&panel, QPoint(0, heading->height())).y() <= group->mapTo(&panel, QPoint()).y());
         panel.findChild<QToolButton*>("connectionPreferencesToggle")->click();
-        QTest::qWait(50);
+        QCoreApplication::processEvents();
         auto* preferences = panel.findChild<QWidget*>("connectionPreferencesBody");
         auto* scroll = panel.findChild<QScrollArea*>();
-        bool allVisible = true;
-        for (QCheckBox* box : preferences->findChildren<QCheckBox*>()) {
-            allVisible = allVisible && scroll->viewport()->rect().contains(QRect(box->mapTo(scroll->viewport(), QPoint()), box->size()));
-        }
-        check("expanding preferences exposes every checkbox without manual scrolling", allVisible);
+        const auto boxes = preferences->findChildren<QCheckBox*>();
+        const auto allPreferencesVisible = [&] {
+            for (QCheckBox* box : boxes) {
+                const QRect bounds(box->mapTo(scroll->viewport(), QPoint()), box->size());
+                if (!scroll->viewport()->rect().contains(bounds)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        check("expanding preferences exposes every checkbox without manual scrolling",
+              QTest::qWaitFor(allPreferencesVisible, 1000));
         auto* locations = panel.findChild<QListWidget*>("connectionStationList");
         const QJsonObject beforeReorder = panel.workspaceSnapshot();
         const QJsonArray originalOrder = beforeReorder.value("stations").toArray();
