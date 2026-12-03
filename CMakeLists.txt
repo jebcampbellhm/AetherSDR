@@ -7,7 +7,7 @@ if(POLICY CMP0156)
     cmake_policy(SET CMP0156 NEW)
 endif()
 
-project(AetherSDR VERSION 26.11.4 LANGUAGES C CXX)
+project(AetherSDR VERSION 26.12.1 LANGUAGES C CXX)
 
 if(IOS)
     include(cmake/AetherIOS.cmake)
@@ -1426,6 +1426,7 @@ set(MODEL_SOURCES
     src/models/DigitalVoiceWaveformHistory.cpp
     src/models/BandSettings.cpp
     src/models/BandPlanManager.cpp
+    src/models/ClientTransverter.cpp
     src/models/XvtrPolicy.cpp
     src/models/AntennaGeniusModel.cpp
     src/models/GreenHeronModel.cpp
