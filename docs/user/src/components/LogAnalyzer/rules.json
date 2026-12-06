@@ -94,7 +94,7 @@
       "source": [
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 8391,
+          "line": 8399,
           "text": "\"RadioModel: terminal GUI client registration failure\""
         }
       ]
@@ -111,12 +111,12 @@
       "source": [
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 8321,
+          "line": 8329,
           "text": "RadioModel: this GUI client was force-disconnected by another client"
         },
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 8363,
+          "line": 8371,
           "text": "RadioModel: radio disconnected this session because another GUI client used the same ID"
         }
       ]
@@ -133,7 +133,7 @@
       "source": [
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 8230,
+          "line": 8238,
           "text": "RadioModel: multiFLEX disabled, other clients present"
         }
       ]
@@ -167,7 +167,7 @@
       "source": [
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 9603,
+          "line": 9611,
           "text": "consecutive pings unanswered — forcing disconnect"
         }
       ]
@@ -210,7 +210,7 @@
       "source": [
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 8615,
+          "line": 8623,
           "text": "RadioModel: no VITA-49 UDP data received after 10s"
         }
       ]
@@ -227,7 +227,7 @@
       "source": [
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 8593,
+          "line": 8601,
           "text": "RadioModel: UDP stream setup failed"
         },
         {
@@ -237,7 +237,7 @@
         },
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 8669,
+          "line": 8677,
           "text": "RadioModel: client udpport collision"
         }
       ]
@@ -452,12 +452,12 @@
       "source": [
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 1283,
+          "line": 1285,
           "text": "RadioModel: dax_rx stream create for channel"
         },
         {
           "file": "src/core/backends/flex/PanadapterStream.cpp",
-          "line": 2226,
+          "line": 2227,
           "text": "stream create failed/dropped"
         }
       ]
@@ -474,7 +474,7 @@
       "source": [
         {
           "file": "src/models/RadioModel.cpp",
-          "line": 13080,
+          "line": 13098,
           "text": "RadioModel: DAX TX create failed"
         }
       ]
@@ -530,7 +530,7 @@
       "source": [
         {
           "file": "src/core/TciIoWorker.cpp",
-          "line": 131,
+          "line": 146,
           "text": "TciServer: listen failed"
         }
       ]
@@ -978,12 +978,12 @@
       "source": [
         {
           "file": "src/core/backends/icom/IcomSession.cpp",
-          "line": 194,
+          "line": 195,
           "text": "session failed:"
         },
         {
           "file": "src/core/backends/icom/IcomSession.cpp",
-          "line": 274,
+          "line": 275,
           "text": "the radio rejected the username or password"
         }
       ]
@@ -1000,7 +1000,7 @@
       "source": [
         {
           "file": "src/core/backends/icom/IcomSession.cpp",
-          "line": 413,
+          "line": 414,
           "text": "the radio released the serial and audio streams; "
         }
       ]
@@ -1017,7 +1017,7 @@
       "source": [
         {
           "file": "src/core/backends/icom/IcomStream.cpp",
-          "line": 144,
+          "line": 145,
           "text": "radio is not answering RS-BA1 on that port."
         }
       ]

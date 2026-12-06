@@ -1195,9 +1195,11 @@ void RadioModel::setupBackend(const QString& family)
                     applyBackendTransmitDelta(delta);
                 }
             });
-    connect(m_backend.get(), &IRadioBackend::keyingStateConfirmed,
-            this, [this, generation](bool keyed) {
-                if (generation == m_backendReceiverGeneration) { emit radioTransmitConfirmed(keyed); }
+    connect(m_backend.get(), &IRadioBackend::keyingStateConfirmed, this,
+            [this, generation](bool keyed) {
+                if (generation == m_backendReceiverGeneration) {
+                    emit radioTransmitConfirmed(keyed);
+                }
             });
 
     // aetherd 2.4 (#4094): power-amp status decoded in the backend drives AmpModel.
@@ -1325,6 +1327,10 @@ void RadioModel::setupBackend(const QString& family)
     });
     connect(m_backend.get(), &IRadioBackend::configurationWarning,
             this, &RadioModel::configurationWarning);
+    connect(m_backend.get(), &IRadioBackend::disconnectStatus, this,
+            [this, generation](const QString& message) {
+        if (generation == m_backendReceiverGeneration) { emit disconnectStatus(message); }
+    });
 
     // A change refused while transmitting goes on the panadapter, like the
     // other transmit-time notices: the status bar would hide the TX indicator.
@@ -2204,6 +2210,7 @@ RadioModel::RadioModel(QObject* parent)
     connect(&m_daxTxGuardTimer, &QTimer::timeout, this, &RadioModel::refreshDaxTxOwnershipGuards);
     connect(this, &RadioModel::profileLoadStarted, this, &RadioModel::refreshDaxTxOwnershipGuards);
     connect(this, &RadioModel::profileLoadCompleted, this, &RadioModel::refreshDaxTxOwnershipGuards);
+    connect(this, &RadioModel::radioTransmitConfirmed, this, &RadioModel::observePttForSelection);
     connect(this, &RadioModel::connectionStateChanged, this, &RadioModel::publishDaxTxOwnership);
     connect(this, &RadioModel::capabilitiesChanged, this, &RadioModel::publishDaxTxOwnership);
     connect(this, &RadioModel::radioTransmittingChanged, this, [this](bool transmitting) {
@@ -4666,10 +4673,12 @@ bool RadioModel::wakeIcomRadio(int modelId, int address, QString* error)
     return true;
 }
 
-void RadioModel::disconnectFromRadio()
+void RadioModel::disconnectFromRadio(bool requestStandby)
 {
     ++m_connectionIntentRevision;
-    const RadioDisconnectRequest cleanup{m_rxAudio.streamId};
+    const RadioDisconnectRequest cleanup{
+        m_rxAudio.streamId, RadioDisconnectRequest::Completion::Wait,
+        requestStandby && IcomSettings::standbyOnDisconnect()};
     retireObservationSession();
     resetSessionControls();
     resetAdministration();
@@ -5253,12 +5262,12 @@ QList<int> RadioModel::radioFilterWidthsHz() const
     return backendCapabilities().rxFilterWidthsHz;
 }
 
-RxFilterControl RadioModel::radioFilterControl() const
+RxFilterControl RadioModel::radioFilterControl(int sliceId) const
 {
     if (!m_backend || !isConnected()) {
         return {};
     }
-    return backendCapabilities().rxFilterControl;
+    return backendCapabilities().filterControlForSlice(sliceId);
 }
 
 void RadioModel::selectRadioFilterPreset(int sliceId, int presetId)
@@ -5266,7 +5275,7 @@ void RadioModel::selectRadioFilterPreset(int sliceId, int presetId)
     if (!m_backend || !isConnected()) {
         return;
     }
-    const RxFilterControl control = backendCapabilities().rxFilterControl;
+    const RxFilterControl control = radioFilterControl(sliceId);
     const bool declared = std::any_of(
         control.presets.cbegin(), control.presets.cend(),
         [presetId](const RxFilterPreset& preset) { return preset.id == presetId; });
@@ -6020,11 +6029,10 @@ void RadioModel::publishBackendTransmitEdge(bool tx)
     if (!m_backend || m_flexBackend || m_radioTransmitting == tx)
         return;
     m_radioTransmitting = tx;
-    // With no interlock status this edge is the only settled-RX evidence, as
-    // interlock READY is on a Flex; transmitIdleForSelection() still waits
-    // for the key-up's delivery. Set before the emit, as the interlock path.
+    // Without PTT readback the command edge supplies RX for selection.
+    // A readback-capable backend confirms settled RX separately.
     if (m_interlockState.isEmpty()) {
-        m_daxTxSelectionRxObserved = radioReceivingForTransmitDax();
+        m_daxTxSelectionRxObserved = !tx && !m_backend->capabilities().hasRadioPttReadback;
     }
     emit radioTransmittingChanged(tx);
 }
@@ -11267,14 +11275,24 @@ void RadioModel::dispatchSliceSquelch(const SliceSquelchRequest& request)
     }
 }
 
-void RadioModel::dispatchSliceRxAntenna(const QString& antenna)
+void RadioModel::dispatchSliceRxAntenna(const QString& antenna, const QString& previous)
 {
     if (SliceModel* source = receiveCommandSource()) {
         const QStringList ports = source->rxAntennaList();
-        const ReceiveDispatch result = !ports.isEmpty() && !ports.contains(antenna)
-            ? ReceiveDispatch::Unsupported
-            : m_backend->requestSliceRxAntenna(source->sliceId(), antenna);
-        reportReceiveDispatch(result, QStringLiteral("receive antenna"));
+        if (!ports.isEmpty() && !ports.contains(antenna)) {
+            // An open menu can outlive its option list. This refusal never
+            // reaches the backend, so it cannot produce a corrective echo.
+            const QPointer<RadioModel> alive(this);
+            if (source->rxAntenna() == antenna) {
+                SliceDelta restore;
+                restore.rxAntenna = previous;
+                source->applyChanges(restore);
+            }
+            if (alive) { reportReceiveDispatch(ReceiveDispatch::Unsupported, QStringLiteral("receive antenna")); }
+            return;
+        }
+        reportReceiveDispatch(m_backend->requestSliceRxAntenna(source->sliceId(), antenna),
+                              QStringLiteral("receive antenna"));
     }
 }
 
@@ -13613,6 +13631,7 @@ QJsonObject RadioModel::troubleshootingSnapshot() const
     transmit["profiles"] = profiles;
 
     snapshot["transmit"] = transmit;
+    snapshot["dax_tx"] = daxTxChainState();
 
     QJsonArray panadapters;
     for (auto it = m_panadapters.cbegin(); it != m_panadapters.cend(); ++it)

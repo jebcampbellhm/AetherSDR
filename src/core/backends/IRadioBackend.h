@@ -1299,6 +1299,7 @@ signals:
     void connectionVersionReceived(const QString& version);
     void connected();
     void disconnected();
+    void disconnectStatus(const QString& message);
     void connectionError(const QString& reason);
 
     // A nonfatal radio-configuration problem the operator should fix.
