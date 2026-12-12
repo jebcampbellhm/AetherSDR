@@ -11,6 +11,7 @@
 #include <QDoubleSpinBox>
 #include <QSpinBox>
 #include <QLabel>
+#include <QMetaObject>
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -135,7 +136,11 @@ StationReceiverPanel::StationReceiverPanel(RadioSession* session, QWidget* paren
         refreshControls();
     });
     connect(m_model, &RadioModel::connectionError, this, [this](const QString& error) {
-        if (m_model) { m_status->setText(error); refreshControls(); }
+        if (m_model) {
+            m_status->setText(error);
+            // The model retires the failed attempt after notifying observers.
+            QMetaObject::invokeMethod(this, &StationReceiverPanel::refreshControls, Qt::QueuedConnection);
+        }
     });
     connect(m_model, &RadioModel::sliceLifecycleFailed, this,
         [this](const QString&, int, const QString& reason) {

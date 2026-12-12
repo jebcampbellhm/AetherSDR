@@ -385,7 +385,7 @@ int main(int argc, char** argv)
     // Direct observer cancellation during connected must prevent slice creation.
     OfflineBackend cancelled;
     int cancelledSlices = 0;
-    QObject::connect(&cancelled, &IRadioBackend::connected, &cancelled, &IRadioBackend::disconnectRadio);
+    QObject::connect(&cancelled, &IRadioBackend::connected, &cancelled, &Web888Backend::disconnectRadio);
     QObject::connect(&cancelled, &IRadioBackend::sliceChanged, &app,
                      [&](int, const SliceDelta&) { ++cancelledSlices; });
     cancelled.connectRadio(request);

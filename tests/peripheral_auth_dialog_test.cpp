@@ -2418,6 +2418,8 @@ bool checkKpa500NetworkSetup()
         if (mode->currentData().toString() != "Serial") { return false; }
         auto* baud = dialog.findChild<QComboBox*>("peripheralBaud_kpa500");
         if (!baud || baud->currentData().toInt() != 38400) { return false; }
+#else
+        if (mode->currentData().toString() != "Network") { return false; }
 #endif
         dialog.revealKpa500AdvancedSettings();
         auto* advanced = dialog.findChild<QPushButton*>("peripheralAdvanced_kpa500");
@@ -2428,10 +2430,14 @@ bool checkKpa500NetworkSetup()
             || !backup || backup->isEnabled() || !banner || banner->isEnabled()) {
             return false;
         }
+#ifdef HAVE_SERIALPORT
         mode->setCurrentIndex(mode->findData("Network"));
+        if (PeripheralSettings::deviceString("Kpa500", "ConnectionMode") != "Network") {
+            return false;
+        }
+#endif
         auto* tcpPort = qobject_cast<QSpinBox*>(ports->currentWidget());
         if (!tcpPort || tcpPort->value() != 4200
-            || PeripheralSettings::deviceString("Kpa500", "ConnectionMode") != "Network"
             || PeripheralSettings::deviceString("Kpa500", "SerialPort") != "COM4"
             || PeripheralSettings::deviceInt("Kpa500", "BaudRate") != 38400) {
             return false;

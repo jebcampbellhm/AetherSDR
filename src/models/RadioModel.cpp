@@ -3299,6 +3299,9 @@ void deliverStationPcm(QObject* receiver, const std::shared_ptr<std::atomic<quin
 
 void RadioModel::wireBackendPcm()
 {
+    if (!m_backend) {
+        return;
+    }
     m_backend->setReceiveInterrupted(m_stationReceiveGate.interrupted());
     const quint64 generation = m_backendReceiverGeneration;
     connect(m_backend.get(), &IRadioBackend::audioFrameReady, this,

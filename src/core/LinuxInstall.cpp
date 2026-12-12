@@ -23,6 +23,8 @@
 #include <stdio.h>      // renameat2, RENAME_EXCHANGE
 #include <sys/file.h>   // flock
 #include <unistd.h>     // close
+#elif defined(Q_OS_MACOS)
+#include <stdio.h>      // renamex_np, RENAME_SWAP
 #endif
 
 namespace fs = std::filesystem;
@@ -91,15 +93,19 @@ bool inUse(const QString& folder)
     return false;
 }
 
-// a and b, two folders, trade places in one step where the filesystem can
-// (Linux's RENAME_EXCHANGE): a reader sees one or the other at b, never
-// neither. Elsewhere, two renames, with b back as it was if the second fails.
+// A reader sees one folder or the other at b when the filesystem supports
+// atomic exchange. The fallback restores b if its second rename fails.
 bool exchange(const QString& a, const QString& b, const QString& base)
 {
 #ifdef Q_OS_LINUX
     if (::renameat2(AT_FDCWD, QFile::encodeName(a).constData(), AT_FDCWD, QFile::encodeName(b).constData(),
                     RENAME_EXCHANGE)
         == 0) {
+        return true;
+    }
+#elif defined(Q_OS_MACOS)
+    if (::renamex_np(QFile::encodeName(a).constData(), QFile::encodeName(b).constData(),
+                     RENAME_SWAP) == 0) {
         return true;
     }
 #endif

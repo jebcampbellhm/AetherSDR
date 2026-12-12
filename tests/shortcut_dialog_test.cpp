@@ -429,7 +429,8 @@ int main(int argc, char** argv)
 
         // A cap with no binding of its own shows the shared plain binding,
         // says so, and Clear clears that shared binding.
-        mgr.setBinding(QStringLiteral("cwkey"), QKeySequence(Qt::Key_Control));
+        mgr.setBinding(QStringLiteral("cwkey"),
+                       QKeySequence(shortcutSidedKeyGeneric(kShortcutKeyRightCtrl)));
         EXPECT_TRUE(selectCap(kShortcutKeyRightCtrl));
         EXPECT_TRUE(keyLabel && keyLabel->text().startsWith(QStringLiteral("Right Ctrl (plain "))
                     && keyLabel->text().endsWith(QStringLiteral(", both sides)")));

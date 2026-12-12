@@ -106,7 +106,7 @@ private slots:
             QTRY_COMPARE_WITH_TIMEOUT(port.clientCount(), 1, 2000);
             const QList<QTcpSocket*> accepted = port.findChildren<QTcpSocket*>();
             QCOMPARE(accepted.size(), 1);
-            QCOMPARE(accepted.front()->socketOption(QAbstractSocket::KeepAliveOption).toInt(), 1);
+            QVERIFY(accepted.front()->socketOption(QAbstractSocket::KeepAliveOption).toBool());
             port.stop();
         }
     }

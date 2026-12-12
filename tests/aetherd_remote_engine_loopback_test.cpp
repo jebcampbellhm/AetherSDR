@@ -150,7 +150,16 @@ int main(int argc, char* argv[])
 {
     TestSettingsProfile profile(QStringLiteral("aetherd-remote-engine-loopback"));
     if (!profile.isValid()) { return 1; }
-    QTemporaryDir runtime;
+#ifdef Q_OS_MACOS
+    // Qt derives the Unix socket path from this home on macOS. Keep it
+    // short enough for sockaddr_un while isolating the developer's endpoint.
+    const QTemporaryDir runtime(QStringLiteral("/tmp/aetherd-XXXXXX"));
+    if (!runtime.isValid()) { return 1; }
+    qputenv("CFFIXED_USER_HOME", QFile::encodeName(runtime.path()));
+#else
+    const QTemporaryDir runtime;
+    if (!runtime.isValid()) { return 1; }
+#endif
     qputenv("XDG_RUNTIME_DIR", runtime.path().toLocal8Bit());
     QFile::setPermissions(runtime.path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
     QCoreApplication app(argc, argv);

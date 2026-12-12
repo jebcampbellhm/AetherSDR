@@ -991,8 +991,9 @@ static int runStationReconnect()
         check(attempt < 3 ? terminal->lastOptions.value(QStringLiteral("test.attemptTag")).toInt() == attempt
                           : !terminal->lastOptions.contains(QStringLiteral("test.attemptTag")),
               "each retry receives only its newly submitted options");
-        check(reject() && !first->radioModel().isConnectAttemptInFlight() && reconnect->isEnabled(),
-              "terminal error without disconnect immediately restores Reconnect");
+        check(reject() && !first->radioModel().isConnectAttemptInFlight()
+                  && waitFor([&] { return reconnect->isEnabled(); }),
+              "terminal error without disconnect restores Reconnect");
     }
     check(second->radioModel().isConnected() && monitor->currentData().toInt() == secondId + 1,
           "failed retries leave the other receiver and listening selection intact");

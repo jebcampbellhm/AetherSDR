@@ -237,15 +237,17 @@ int main(int argc, char** argv)
     {
         StubAmp amp;
         VkampConnection conn;
-        QSignalSpy connectedSpy(&conn, &VkampConnection::connected);
+        QSignalSpy statusSpy(&conn, &VkampConnection::statusUpdated);
         conn.connectNetwork(QStringLiteral("127.0.0.1"), amp.tcpPort(), amp.udpPort());
-        spin([&] { return connectedSpy.count() > 0; });
+        const bool initialPollComplete = spin([&] { return !statusSpy.isEmpty(); });
+        spinFor(400);  // Allow a command to pass the rate limiter after the initial poll.
 
         amp.commands.clear();
         conn.selectAntenna(0);
         conn.selectAntenna(4);
         spinFor(400);
-        report("out-of-range antenna ports never reach the wire", amp.commands.isEmpty());
+        report("out-of-range antenna ports never reach the wire",
+               initialPollComplete && amp.commands.isEmpty());
 
         conn.selectAntenna(2);
         report("a valid antenna port is sent as \"32\"",
@@ -338,10 +340,10 @@ int main(int argc, char** argv)
     {
         StubAmp amp;
         VkampConnection conn;
-        QSignalSpy connectedSpy(&conn, &VkampConnection::connected);
+        QSignalSpy statusSpy(&conn, &VkampConnection::statusUpdated);
         QSignalSpy disconnectedSpy(&conn, &VkampConnection::disconnected);
         conn.connectNetwork(QStringLiteral("127.0.0.1"), amp.tcpPort(), amp.udpPort());
-        spin([&] { return connectedSpy.count() > 0; });
+        const bool initialPollComplete = spin([&] { return !statusSpy.isEmpty(); });
 
         conn.disconnect();
         report("disconnect() emits disconnected() itself rather than relying on "
@@ -352,7 +354,7 @@ int main(int argc, char** argv)
         conn.setBypass(true);
         spinFor(300);
         report("commands after a disconnect are dropped, not queued",
-               amp.commands.isEmpty());
+               initialPollComplete && amp.commands.isEmpty());
     }
 
     std::printf("\n%d VK3AMP connection test(s) failed.\n", g_failed);
