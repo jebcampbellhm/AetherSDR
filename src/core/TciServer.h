@@ -123,6 +123,9 @@ public:
     // its revocation token is current, independently of listener state.
     TciRxBinding sliceRxBinding(int sliceId) const;
 
+    // TCI receiver that receives this slice's DAX audio, or -1 without a route.
+    int daxAudioReceiverForSlice(const SliceModel* slice) const;
+
     // (ownsDaxChannel() and the cross-consumer peeking it existed for were
     // replaced by per-consumer holds in PanadapterStream's centralized DAX
     // channel manager — see acquireDaxChannel/releaseDaxChannel. #3305)
@@ -441,6 +444,9 @@ private:
                           const TxCoordinator::Request& txRequest, bool wantsAudio,
                           const DaxTxAudioPermit& daxPermit);
     void retireTrxRequest(TciClient* client, const TxCoordinator::Request& request);
+    void holdKeyUpForRelease(TciClient* client, const TciProtocol::TrxRequest& request,
+                             const TxCoordinator::Request& txRequest, bool wantsAudio,
+                             const DaxTxAudioPermit& daxPermit);
     bool trxWantsAudio(TciClient* client, const TciProtocol::TrxRequest& request) const;
     void tuneSliceAndConfirm(
         TciClient* client, int trx, int channel, int sliceId, long long frequencyHz);
@@ -731,8 +737,11 @@ private:
         bool wantsAudio{false};
         DaxTxAudioPermit daxPermit{DaxTxAudioPermit::blocked()};
         bool waitingForDax{false};
+        bool heldForRelease{false};
     };
+    void queuePendingTrxRequest(PendingTrxRequest next);
     std::optional<PendingTrxRequest> m_pendingTrxRequest;
+    quint64 m_heldKeyUpGeneration{0};
     struct PendingRouteCommand
     {
         enum class Kind {
@@ -805,6 +814,10 @@ private:
     bool m_tciPttRequestedOn { false };
     bool m_tciPttConfirmedOn { false };
     bool m_tciPttCancelPending { false };
+    // The owner has released a confirmed over and the radio has not reported
+    // the unkey yet. A key-up from the owner in this window is held, not
+    // answered from the still-keyed state.
+    bool m_tciPttReleasing { false };
     quint64 m_tciPttGeneration { 0 };
     // Icom publishes an optimistic local unkey edge before CI-V readback. Hold
     // the TCI presentation in a short bounded settle window, but complete it
@@ -835,6 +848,12 @@ private:
     QJsonObject m_lastDisconnect;
     qint64 m_lastDisconnectAtMs { -1 };
     bool m_txAudioPrepared { false };
+    // The engine's DAX TX mode as prepareTxAudio() found it, handed back by
+    // stopTxChrono() (#7737).
+    bool m_daxTxModeBeforeTxAudio { false };
+    // daxTxModeWrites() just after TCI set the mode: a different count at the
+    // end of the over means a newer writer (a TX slice mode change) owns it.
+    quint64 m_daxTxModeWritesAtPrepare { 0 };
     bool              m_txUseRadioRoute{true};
     float             m_txGain{1.0f};
     OverflowMode      m_overflowMode{OverflowMode::Clip};

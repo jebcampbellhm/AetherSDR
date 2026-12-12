@@ -86,6 +86,11 @@ constexpr int kSpanAnswerTimeoutMs = 2000;
 // PTT contract if an accepted CI-V PTT-off readback never arrives.
 constexpr int kIcomTciUnkeySettleMs = 500;
 
+// How long a key-up held during its owner's unkey waits for the radio to
+// report receive before it is refused, so that a transmitter kept keyed by
+// something else (operator MOX) cannot pick it up much later.
+constexpr int kTciPttReleaseHoldMs = 1250;
+
 // A Flex band change drops TX for up to ~340 ms (observed, not specified), so
 // the GUI split state is published once this has passed. If a slow machine
 // exceeds it, a spurious split_enable:false can go out; the next TX edge
@@ -3004,6 +3009,58 @@ void TciServer::retireTrxRequest(TciClient* client, const TxCoordinator::Request
     }
 }
 
+void TciServer::queuePendingTrxRequest(PendingTrxRequest next)
+{
+    // One slot: a different client's queued key-up is refused, not dropped
+    // without a reply, before the new request takes its place.
+    if (m_pendingTrxRequest && m_pendingTrxRequest->client
+        && m_pendingTrxRequest->client != next.client) {
+        const PendingTrxRequest displaced = *m_pendingTrxRequest;
+        m_pendingTrxRequest.reset();
+        qCInfo(lcCat) << "TCI PTT: trx" << displaced.request.trx
+                      << "declined - another client's key-up took its place in the queue";
+        retireTrxRequest(displaced.client, displaced.txRequest);
+        if (displaced.client && displaced.client->live()) {
+            replyText(displaced.client,
+                      QStringLiteral("trx:%1,false;").arg(displaced.request.trx));
+        }
+    }
+    m_pendingTrxRequest = std::move(next);
+}
+
+void TciServer::holdKeyUpForRelease(TciClient* client, const TciProtocol::TrxRequest& request,
+                                    const TxCoordinator::Request& txRequest, bool wantsAudio,
+                                    const DaxTxAudioPermit& daxPermit)
+{
+    // A repeat keeps the first deadline; a trx:false clears the held request.
+    if (m_pendingTrxRequest && m_pendingTrxRequest->heldForRelease
+        && m_pendingTrxRequest->client == client) {
+        return;
+    }
+    // Replayed by drainDeferredRoutingAndPtt() once the unkey has cleared the
+    // owner; until then the radio is still keyed from the released over, and
+    // answering trx:true from that state would report a key-up never made.
+    queuePendingTrxRequest(PendingTrxRequest { client, request, txRequest, wantsAudio, daxPermit,
+                                               false, true });
+    const quint64 generation = ++m_heldKeyUpGeneration;
+    const QPointer<TciServer> self(this);
+    const QPointer<TciClient> requester(client);
+    QTimer::singleShot(kTciPttReleaseHoldMs, this,
+                       [self, requester, txRequest, generation, trx = request.trx]() {
+        if (!self || generation != self->m_heldKeyUpGeneration || !self->m_pendingTrxRequest
+            || !self->m_pendingTrxRequest->heldForRelease) {
+            return;
+        }
+        self->m_pendingTrxRequest.reset();
+        qCWarning(lcCat) << "TCI PTT: trx" << trx
+                         << "declined - the radio did not finish the previous unkey in time";
+        if (requester) {
+            self->retireTrxRequest(requester, txRequest);
+            self->replyText(requester, QStringLiteral("trx:%1,false;").arg(trx));
+        }
+    });
+}
+
 void TciServer::handleTrxRequest(TciClient* client, const TciProtocol::TrxRequest& request)
 {
     ClientState* state = clientStateFor(client);
@@ -3117,7 +3174,12 @@ void TciServer::handleTrxRequest(TciClient* client, const TciProtocol::TrxReques
     if (request.transmitting
         && (m_routeTransitionInFlight || m_tciPttCancelPending
             || m_icomUnkeySettle.isSettling())) {
-        m_pendingTrxRequest = PendingTrxRequest { client, request, txRequest, wantsAudio, daxPermit };
+        queuePendingTrxRequest(
+            PendingTrxRequest { client, request, txRequest, wantsAudio, daxPermit });
+        return;
+    }
+    if (request.transmitting && m_tciPttReleasing && m_tciPttClient == client) {
+        holdKeyUpForRelease(client, request, txRequest, wantsAudio, daxPermit);
         return;
     }
     if (!request.transmitting) {
@@ -3160,6 +3222,7 @@ void TciServer::handleTrxRequest(TciClient* client, const TciProtocol::TrxReques
         }
         ++m_tciPttGeneration;
         m_tciPttRequestedOn = false;
+        m_tciPttReleasing = true;
         requestTciPttOff();
         if (m_icomUnkeySettle.isSettling()) {
             // RadioModel and IcomCivBackend publish an optimistic local false
@@ -3586,6 +3649,19 @@ TciRxBinding TciServer::sliceRxBinding(int sliceId) const
     const QPointer<SliceModel> owner = m_rxBindingOwners.value(key);
     if (!m_model || !owner || m_model->slice(sliceId) != owner || !binding.current()) { return {}; }
     return binding;
+}
+
+int TciServer::daxAudioReceiverForSlice(const SliceModel* slice) const
+{
+    if (!slice || slice->daxChannel() < 1) {
+        return -1;
+    }
+    const quint64 key = TciIoWorker::rxRouteKey(true, slice->daxChannel());
+    const TciRxBinding binding = m_rxBindings.value(key);
+    if (m_rxBindingOwners.value(key) != slice || !binding.current()) {
+        return -1;
+    }
+    return binding.trx;
 }
 
 void TciServer::refreshRxBindings()
@@ -5200,6 +5276,7 @@ void TciServer::rearmKeyedRefusals()
 void TciServer::clearTciPttClient()
 {
     m_tciPttClient.clear();
+    m_tciPttReleasing = false;
     // A TCI key can end after the last TransmitModel/radio edge has fired.
     rearmKeyedRefusals();
 }
@@ -5805,7 +5882,11 @@ void TciServer::prepareTxAudio()
     // PCC 0x0123) — matches the dax=1 command sent below.
     if (m_audio) {
         m_audio->setDaxTxUseRadioRoute(m_txUseRadioRoute);
+        // The mode is the engine's, shared with the TX slice's digital mode
+        // and the DAX bridge: note what it was, to hand it back (#7737).
+        m_daxTxModeBeforeTxAudio = m_audio->isDaxTxMode();
         m_audio->setDaxTxMode(true);
+        m_daxTxModeWritesAtPrepare = m_audio->daxTxModeWrites();
     }
 
     // Create the TX resampler with the 48 kHz default (WSJT-X). onBinaryMessage
@@ -5915,7 +5996,14 @@ void TciServer::stopTxChrono()
 {
     m_io->post([io = m_io.get()] { io->stopChrono(); });
     m_txChronoClient = nullptr;
-    if (m_audio && m_txAudioPrepared) { m_audio->setDaxTxMode(false); }
+    // Hand the engine's DAX TX mode back as prepareTxAudio() found it: a
+    // digital-mode TX slice and the DAX bridge rely on it after the over (#7737).
+    // A write during the over (the TX slice changed mode) is newer than the
+    // saved value and stays.
+    if (m_audio && m_txAudioPrepared
+        && m_audio->daxTxModeWrites() == m_daxTxModeWritesAtPrepare) {
+        m_audio->setDaxTxMode(m_daxTxModeBeforeTxAudio);
+    }
     m_txAudioPrepared = false;
     if (m_model) {
         m_model->releaseTransmitDax(RadioModel::DaxTxFlagHolder::Tci);

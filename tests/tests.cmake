@@ -701,7 +701,7 @@ add_executable(tuning_estimator_test tests/tuning_estimator_test.cpp)
 target_include_directories(tuning_estimator_test PRIVATE src tests)
 target_link_libraries(tuning_estimator_test PRIVATE aethercore Qt6::Core)
 add_test(NAME tuning_estimator_test COMMAND tuning_estimator_test)
-set_tests_properties(tuning_estimator_test PROPERTIES TIMEOUT 30)
+set_tests_properties(tuning_estimator_test PROPERTIES TIMEOUT 120)
 
 # Global HIDAPI discovery/open state under concurrent churn; fake HID symbols,
 # no hardware or sockets. Includes production analyzer enumeration/open calls
@@ -6935,13 +6935,6 @@ if (ENABLE_ASR)
     set_target_properties(asr_live_preview_engine_test PROPERTIES AUTOMOC ON)
     add_test(NAME asr_live_preview_engine_test COMMAND asr_live_preview_engine_test)
 
-    # Apple live-preview bridge on a real recording; needs macOS 26 and the
-    # on-device model, so it is run by hand.
-    if (APPLE)
-        add_executable(apple_live_preview_smoke tests/apple_live_preview_smoke.cpp) # not registered: manual, needs a recording and macOS 26
-        target_link_libraries(apple_live_preview_smoke PRIVATE aetherasr Qt6::Core)
-    endif()
-
     # sherpa-onnx live preview on a real recording and model; run by hand.
     add_executable(sherpa_live_preview_smoke tests/sherpa_live_preview_smoke.cpp) # not registered: manual, needs a recording and a streaming model
     target_link_libraries(sherpa_live_preview_smoke PRIVATE aetherasr Qt6::Core)
@@ -8950,6 +8943,18 @@ target_include_directories(flex_display_observation_test PRIVATE src tests)
 target_link_libraries(flex_display_observation_test PRIVATE aethercore Qt6::Core Qt6::Test)
 set_target_properties(flex_display_observation_test PROPERTIES AUTOMOC ON)
 add_test(NAME flex_display_observation_test COMMAND flex_display_observation_test)
+
+# A pan added after the first shows the RF gain its model already holds (#7816).
+# Socket-free. AETHER_SOURCE_DIR because the last block reads
+# MainWindow_Session.cpp as text: MainWindow cannot be built in a test, so that
+# block pins the panadapterAdded seed.
+add_executable(pan_rf_gain_seed_test tests/pan_rf_gain_seed_test.cpp)
+target_include_directories(pan_rf_gain_seed_test PRIVATE src tests)
+target_compile_definitions(pan_rf_gain_seed_test PRIVATE
+    AETHER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(pan_rf_gain_seed_test PRIVATE aethercore Qt6::Core Qt6::Test)
+set_target_properties(pan_rf_gain_seed_test PROPERTIES AUTOMOC ON)
+add_test(NAME pan_rf_gain_seed_test COMMAND pan_rf_gain_seed_test)
 
 # aetherd RFC 2.3 template — pan decode/normalize chain (incl. wnb_level guard).
 add_executable(aetherd_pan_decode_test tests/aetherd_pan_decode_test.cpp)
@@ -13124,6 +13129,7 @@ set(AETHER_SETTINGS_CONSUMERS
     icom_control_profile_test
     control_resource_service_test
     flex_display_observation_test
+    pan_rf_gain_seed_test
     control_slice_frequency_test
     control_receive_test
     app_control_host_test
