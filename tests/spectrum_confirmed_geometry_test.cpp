@@ -1325,10 +1325,6 @@ public:
         }
         auto* pinch = static_cast<QPinchGesture*>(state);
         pinch->setCenterPoint(frame->center);
-#ifdef Q_OS_MACOS
-        // The Mac recognizer supplies the current screen position via the hot spot.
-        pinch->setHotSpot(frame->center);
-#endif
         pinch->setLastScaleFactor(pinch->scaleFactor());
         pinch->setScaleFactor(frame->scale);
         pinch->setChangeFlags(QPinchGesture::ScaleFactorChanged);
@@ -1353,7 +1349,13 @@ int runTabletPinchZoom()
         pan.setFrequencyRangeImmediate(14.2, 0.2);
         constexpr double anchorMhz = 14.16;
         const int anchorX = SpectrumOffscreenTestAccess::carrierX(pan, anchorMhz);
+#ifdef Q_OS_MACOS
+        // The hidden widget cannot be hit-tested by a global hot spot. Replay
+        // the Mac recognizer's widget-local center through the fallback path.
+        const QPoint center(anchorX, 160);
+#else
         const QPoint center = pan.mapToGlobal(QPoint(anchorX, 160));
+#endif
         QSignalSpy requests(&pan, &SpectrumWidget::frequencyRangeChangeRequested);
         const auto requestedSpan = [&](double span) {
             const auto matches = [&] {
