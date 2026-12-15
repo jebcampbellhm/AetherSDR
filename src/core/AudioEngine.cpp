@@ -128,7 +128,6 @@ static void copyDfnrSettings(const DeepFilterFilter& source,
 #endif
 
 namespace {
-constexpr qint64 kTxAutoRestartMinRuntimeMs = 60000;
 constexpr qint64 kScopeEmitMinIntervalMs = 25;  // ~40 fps, per RX/TX source
 // The strip's "Waveform CE-SSB" panel renders at higher refresh than
 // the floating Waveform applet, so its dedicated post-chain emit
@@ -9072,9 +9071,36 @@ void AudioEngine::logTxCaptureHealthSummary(const QString& reason, bool anomaly)
 
 // ─── TX stream ────────────────────────────────────────────────────────────────
 
+#ifdef Q_OS_IOS
+bool AudioEngine::setIOSMicrophoneUse(IOSMicUse use, bool on, const QHostAddress& address,
+                                      bool primaryRoute)
+{
+    const bool wasTesting = m_iosMic.testing();
+    if (!m_iosMic.set(use, on)) { return true; }
+    const bool radio = m_iosMic.primary() && primaryRoute && (m_hostModulation || hasAnyTxStream());
+    const bool wanted = radio || m_iosMic.testing();
+    // Discard queued samples when changing between local and radio use.
+    if (isTxStreaming() && (!wanted || wasTesting != m_iosMic.testing())) {
+        stopTxStream();
+    }
+    if (!wanted || isTxStreaming()) { return true; }
+    if (startTxStream(address, 4991)) { return true; }
+    if (use != IOSMicUse::Primary) { m_iosMic.set(use, false); }
+    return false;
+}
+
+void AudioEngine::stopIOSRadioCapture()
+{
+    if (!m_iosMic.testing()) { stopTxStream(); }
+}
+#endif
+
 bool AudioEngine::startTxStream(const QHostAddress& radioAddress, quint16 radioPort)
 {
     if (m_audioSource) return true;  // already running
+#ifdef Q_OS_IOS
+    if (!m_iosMic.beginOpen()) { return false; }
+#endif
 
     // WASAPI silent-open recovery (#2929). If the previous open was driven by
     // the silence watchdog, m_txSilentOpenRetryArmed is true; consume it here
@@ -9343,6 +9369,7 @@ bool AudioEngine::startTxStream(const QHostAddress& radioAddress, quint16 radioP
             return;
         }
 
+        constexpr qint64 kTxAutoRestartMinRuntimeMs = 60000;
         const qint64 runtimeMs = m_txSourceStartTime.isValid() ? m_txSourceStartTime.elapsed() : 0;
         if (!m_txSourceStartTime.isValid() || runtimeMs < kTxAutoRestartMinRuntimeMs) {
             qCWarning(lcAudio) << "AudioEngine: QAudioSource stopped too soon, not auto-restarting TX"
@@ -9364,7 +9391,10 @@ bool AudioEngine::startTxStream(const QHostAddress& radioAddress, quint16 radioP
         }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 #else
-    // Linux/Windows: pull mode works fine
+    // Pull-mode input.
+#ifdef Q_OS_IOS
+    if (!prepareIOSMicrophone()) { return false; }
+#endif
     m_audioSource = new QAudioSource(dev, fmt, this);
     m_micDevice = m_audioSource->start();
     if (!m_micDevice) {
@@ -9439,6 +9469,9 @@ bool AudioEngine::startTxStream(const QHostAddress& radioAddress, quint16 radioP
                             QStringLiteral("QAudioSource::start returned null (%1)").arg(firstError),
                             txFallbackReasons);
         delete m_audioSource; m_audioSource = nullptr;
+#ifdef Q_OS_IOS
+        finishIOSMicrophone();
+#endif
         return false;
 #endif
     }
@@ -9563,6 +9596,10 @@ void AudioEngine::stopTxStream()
             audioSource->stop();
         }
         delete audioSource;
+#ifdef Q_OS_IOS
+        finishIOSMicrophone();
+        m_iosMic.rearm();
+#endif
     }
 #ifdef Q_OS_MACOS
     if (micBuffer) {
@@ -9809,8 +9846,13 @@ void AudioEngine::onTxAudioReady()
         }
     }
 #else
-    if (!m_micDevice
-        || (!m_hostModulation && m_txStreamId == 0 && m_remoteTxStreamId == 0)) return;
+    if (!m_micDevice) { return; }
+#ifdef Q_OS_IOS
+    const bool localTest = m_iosMic.testing();
+#else
+    constexpr bool localTest = false;
+#endif
+    if (!localTest && !m_hostModulation && m_txStreamId == 0 && m_remoteTxStreamId == 0) { return; }
     // Drop-to-latest: if a residue survived the drain above, transmit the
     // freshest block rather than walking a backlog of hours-old audio onto the
     // air 1.36 s at a time.
@@ -9870,6 +9912,9 @@ void AudioEngine::onTxAudioReady()
     // processStereoToStereo() here: that helper would average raw mic L/R and
     // reintroduce the one-sided-channel 6.02 dB loss.
     const bool radeMode = m_radeMode.load(std::memory_order_acquire);
+#ifdef Q_OS_IOS
+    if (localTest && radeMode) { return; }
+#endif
 
     // RADE is a separate fixed 24 kHz island with its own resampler, gain and
     // metering, all Int16-typed. Rather than thread float through a path this
@@ -10017,6 +10062,14 @@ void AudioEngine::onTxAudioReady()
     if (auto* mon = m_txFinalMonitor.load(std::memory_order_acquire)) {
         mon->feedTxPostDsp(data);
     }
+#ifdef Q_OS_IOS
+    // A DSP-only recording ends here, before the recorder, keyer or radio.
+    if (localTest) {
+        emitTxPostChainScopeFromInt16Stereo(data, DEFAULT_SAMPLE_RATE);
+        accumulatePcMicMeterInt16Stereo(data);
+        return;
+    }
+#endif
     // Expose the post-limiter int16 stream so the QSO recorder captures voice TX
     // for Client-Side recording (#3556). Emitted unconditionally; the recorder
     // slot fast-returns when not recording / not transmitting, so this is cheap.
@@ -10266,6 +10319,9 @@ void AudioEngine::setOutputDevice(const QAudioDevice& dev, AudioDeviceSelection 
 
 void AudioEngine::setInputDevice(const QAudioDevice& dev, AudioDeviceSelection selection)
 {
+#ifdef Q_OS_IOS
+    m_iosMic.rearm();
+#endif
     m_inputDevice = dev;
     qCDebug(lcAudio) << "AudioEngine: input device set to" << dev.description();
 
@@ -10336,6 +10392,9 @@ void AudioEngine::setRadeMode(bool on)
         }
     }
     m_radeMode.store(on, std::memory_order_release);
+#ifdef Q_OS_IOS
+    if (on) { emit iosVoiceTestsUnavailable(); }
+#endif
     // RADE TX: onTxAudioReady() emits txRawPcmReady and returns; RADEEngine encodes
     // and sends via sendModemTxAudio() -> buildVitaTxPacket() -> dax_tx. The radio
     // modulates dax_tx only when dax=1 (set by activateRADE() via DIGU/DIGL ->
@@ -10468,6 +10527,9 @@ void AudioEngine::setDaxTxMode(bool on)
     m_daxTxModeWrites.fetch_add(1);
     const bool previous = m_daxTxMode.exchange(on);
     if (previous != on) {
+#ifdef Q_OS_IOS
+        if (on) { emit iosVoiceTestsUnavailable(); }
+#endif
         qCDebug(lcDax) << "AudioEngine: DAX TX mode"
                        << (on ? "enabled" : "disabled")
                        << "route=" << (m_daxTxUseRadioRoute ? "radio-dax" : "float32-dax-tx")
@@ -10996,6 +11058,15 @@ void AudioEngine::applyBackendAudioCapabilities(
     const bool wasSeamAudio = m_hostModulation;
     const bool seamAudio = connected && caps.takesTxAudioOverSeam && caps.canTransmit;
     setHostModulation(seamAudio);
+#ifdef Q_OS_IOS
+    if (!connected) {
+        m_iosMic = {};
+        if (isTxStreaming()) { stopTxStream(); }
+    } else if (!caps.canTransmit && m_iosMic.primary()) {
+        m_iosMic.set(IOSMicUse::Primary, false);
+        stopIOSRadioCapture();
+    }
+#endif
     // Only startTxStream() refreshes the missing-input flag. Without a radio,
     // or once the seam route is withdrawn, it describes no capture: clear it so
     // a reconnect does not report NoInputDevice before capture is retried.
@@ -11011,9 +11082,13 @@ void AudioEngine::applyBackendAudioCapabilities(
             startRxStream();
         }
     } else if ((wasSeamAudio || seamAudio) && isTxStreaming()) {
-        // Capability withdrawal must close capture even though canTransmit is
-        // now false. Flex-owned streams retain their own lifecycle.
+        // Capability withdrawal closes radio capture. An independent local
+        // DSP test keeps its own lifetime on iPad.
+#ifdef Q_OS_IOS
+        stopIOSRadioCapture();
+#else
         stopTxStream();
+#endif
     }
 }
 

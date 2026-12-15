@@ -109,6 +109,7 @@ public:
     // Use the active regional plan when mapping the slice frequency to a
     // native band button. The manager is owned by MainWindow.
     void setBandPlanManager(BandPlanManager* manager);
+    QWidget* bandPanel() const { return m_bandPanel; }
     // Firmware DSP and panadapter-wide blanking are independent capabilities.
     void setWnbAvailability(bool hasRadioDsp, bool supported);
     // Whether the connected backend drives its own receive RF gain

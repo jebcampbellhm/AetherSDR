@@ -34,6 +34,12 @@ public:
     // bright the moment a Quindar tone starts and dims when it ends —
     // no polling.  `active` true == chip flashes; false == idle styling.
     void setQuindarActive(bool active);
+#ifdef Q_OS_IOS
+    void setTestToneActive(bool on);
+    void cancelTestTone() { emit testToneRequested(false); }
+signals:
+    void testToneRequested(bool on);
+#endif
 
 private:
     void applyEnable(bool on);

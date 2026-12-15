@@ -1514,6 +1514,10 @@ void MainWindow::wireRadioModel()
     // ── Wire up radio model ────────────────────────────────────────────────
     connect(&m_radioModel, &RadioModel::connectionStateChanged, this, [this](bool connected) {
         if (!connected) {
+#ifdef Q_OS_IOS
+            setIOSMicrophoneUse(IOSMicUse::Primary, false);
+            cancelIOSVoiceTests();
+#endif
             m_pendingDisplayWrites.flush();
             // No automatic reconnect follows, so nothing depends on the account.
             if (m_userDisconnected) {
@@ -1958,7 +1962,15 @@ void MainWindow::wireRadioModel()
             if (!m_audio->isTxStreaming() && m_audio->hasAnyTxStream()) {
                 audioStartTx(m_radioModel.radioAddress(), 4991);
             }
-        } else {
+        }
+#ifdef Q_OS_IOS
+        // Networked radios can keep MIC selected while using the host's
+        // input. Gain/status updates must not tear down that capture.
+        else if (!m_radioModel.backendCapabilities().takesTxAudioOverSeam)
+#else
+        else
+#endif
+        {
             audioStopTx();
         }
         // PooDoo Audio readiness indicator — turn the chain widget's
@@ -1983,7 +1995,12 @@ void MainWindow::wireRadioModel()
             // If the user pulls the plug on readiness mid-recording
             // (mic source away from PC, or DAX back on), stop the
             // recording — auto-play kicks in via recordingStopped.
-            if (!ready && m_finalMonitor && m_finalMonitor->isRecording()) {
+#ifdef Q_OS_IOS
+            const bool stopRecording = tx.daxOn() || m_audio->isRadeMode();
+#else
+            const bool stopRecording = !ready;
+#endif
+            if (stopRecording && m_finalMonitor && m_finalMonitor->isRecording()) {
                 m_finalMonitor->stopRecording();
             }
         }
@@ -4138,14 +4155,14 @@ void MainWindow::showStationWorkspace()
         if (tabletUiEnabled()) {
             dock->setFeatures(QDockWidget::NoDockWidgetFeatures);
             dock->setTitleBarWidget(new QWidget(dock));
-            // The desktop dock's 300-point default leaves no useful waterfall
-            // space on iPad. Present it as a full-area page with its Done action.
-            connect(dock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
-                centralWidget()->setVisible(!visible);
-            });
         }
         auto* workspace = new StationWorkspace(&m_radioModel, dock);
-        connect(workspace, &CanonSurface::closeRequested, dock, &QDockWidget::hide);
+        connect(m_titleBar, &TitleBar::pcAudioToggled, workspace, &StationWorkspace::refreshMonitorStatus);
+        if (tabletUiEnabled()) {
+            connect(workspace, &CanonSurface::closeRequested, this, &MainWindow::closeTabletTool);
+        } else {
+            connect(workspace, &CanonSurface::closeRequested, dock, &QDockWidget::hide);
+        }
         connect(workspace, &StationWorkspace::receiversChanged, this, [this] {
             scheduleRadioTabRefresh();
             for (auto* dialog : findChildren<RadioSetupDialog*>()) {
@@ -4158,11 +4175,13 @@ void MainWindow::showStationWorkspace()
             if (!m_audio) { return; }
             const TxCoordinator::Context microphone = allowed && m_radioModel.isConnected()
                 ? m_radioModel.captureTxMedia(m_microphoneTxProducer) : TxCoordinator::Context{};
-            // Refresh authority only: no capture start, PC Audio toggle,
-            // device change or radio-setting write accompanies designation.
+            // Designation never keys the radio or changes its audio settings.
             QMetaObject::invokeMethod(m_audio, [audio = m_audio, microphone] {
                 audio->setMicrophoneContext(microphone);
             });
+#ifdef Q_OS_IOS
+            setIOSMicrophoneUse(IOSMicUse::Primary, allowed);
+#endif
         });
         wireMonitorAudio();
         connect(workspace, &StationWorkspace::monitorSelectionChanged,
@@ -4175,9 +4194,14 @@ void MainWindow::showStationWorkspace()
             router->selectSource(-1);
         });
         dock->setWidget(workspace);
-        addDockWidget(Qt::BottomDockWidgetArea, dock);
+        if (!tabletUiEnabled()) { addDockWidget(Qt::BottomDockWidgetArea, dock); }
     }
-    dock->show(); dock->raise();
+    if (tabletUiEnabled()) {
+        showTabletTool(QStringLiteral("station"), tr("Receivers"), dock, true);
+    } else {
+        dock->show();
+        dock->raise();
+    }
 }
 
 void MainWindow::configureStationSetupDialog(RadioSetupDialog* dialog, const QString& id)

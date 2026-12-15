@@ -1280,6 +1280,10 @@ private:
     QColor tnfLineColor(const TnfMarker& tnf) const;
     int  tnfAtPixel(int x, int preferredId = -1) const;
     bool sliceCursorShapeAt(const QPoint& localPos, Qt::CursorShape& shape) const;
+    QRect tabletSliceGrip(const SliceOverlay& slice) const;
+    const SliceOverlay* tabletSliceAt(const QPoint& pos) const;
+    bool beginTabletSliceDrag(const QPoint& pos);
+    void beginVfoDrag(int x, double frequencyMhz);
     bool spectrumDefaultsToCrosshairAt(const QPoint& localPos) const;
     void installVfoCursorEventFilter(VfoWidget* widget);
     void setVfoCursorOverride(Qt::CursorShape shape);
@@ -2162,6 +2166,7 @@ private:
     QTimer* m_fftPresentWake{nullptr};
     // VFO passband drag state (#404)
     bool m_draggingVfo{false};
+    bool m_waitingForTabletDrag{false};
     int  m_vfoDragOffsetHz{0};  // Hz offset from VFO at grab point (#1120)
     // Edge auto-pan during VFO drag: while the cursor sits in the edge zone this
     // timer drives a pan *velocity* (scaled by edge depth, ramping with hold time)

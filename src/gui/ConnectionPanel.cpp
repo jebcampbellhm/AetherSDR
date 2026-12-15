@@ -40,6 +40,7 @@
 #include <QPixmap>
 #include <QPen>
 #include <QInputMethod>
+#include <QInputMethodQueryEvent>
 #include <QMouseEvent>
 #include <QAction>
 #include <QProxyStyle>
@@ -80,6 +81,7 @@
 #include <QNetworkDatagram>
 #include <QDeadlineTimer>
 #include <QTimer>
+#include <QTransform>
 #include <QVBoxLayout>
 #include <QWindow>
 #include <QMediaDevices>
@@ -140,11 +142,20 @@ public:
             hints = Qt::ImhEmailCharactersOnly | Qt::ImhNoAutoUppercase;
         } else if (name == QLatin1String("connectionmanualip")) {
             hints = Qt::ImhUrlCharactersOnly | Qt::ImhNoPredictiveText | Qt::ImhNoAutoUppercase;
+        } else if (tabletUiEnabled() && name.endsWith(QLatin1String("user"))) {
+            hints |= Qt::ImhNoPredictiveText | Qt::ImhNoAutoUppercase;
         }
         if (auto* combo = qobject_cast<QComboBox*>(field->parentWidget())) {
             combo->setInputMethodHints(hints);
         }
         field->setInputMethodHints(hints);
+        // iPadOS opens the keyboard from the whole field. The tiny trailing
+        // actions compete with the caret and the editable combo's drop-down.
+        if (tabletUiEnabled()) {
+            field->setClearButtonEnabled(false);
+            field->installEventFilter(this);
+            return;
+        }
         m_action = field->addAction(QIcon(), QLineEdit::TrailingPosition);
         m_action->setObjectName(field->objectName() + QStringLiteral("Keyboard"));
         m_action->setText(tr("Show onscreen keyboard"));
@@ -157,6 +168,15 @@ public:
     }
     bool eventFilter(QObject*, QEvent* event) override
     {
+        if (!m_action) {
+            if (event->type() == QEvent::MouseButtonRelease) {
+                const auto* mouse = static_cast<QMouseEvent*>(event);
+                if (mouse->button() == Qt::LeftButton && m_field->rect().contains(mouse->pos())) {
+                    showKeyboard();
+                }
+            }
+            return false;
+        }
         if (event->type() == QEvent::FocusIn || event->type() == QEvent::Show) { updateVisibility(); }
         if (event->type() == QEvent::MouseButtonRelease) {
             const auto* mouse = static_cast<QMouseEvent*>(event);
@@ -196,7 +216,7 @@ private:
         QTimer::singleShot(0, m_field, [] { QGuiApplication::inputMethod()->show(); });
     }
     QLineEdit* m_field;
-    QAction* m_action;
+    QAction* m_action{nullptr};
 };
 
 void prepareTouchTextEntries(QWidget* root)
@@ -209,8 +229,236 @@ void prepareTouchTextEntries(QWidget* root)
     }
 }
 
+// Keep the keyboard and the form on the same field, including editors inside
+// an editable combo or a port spin box. The visible rows depend on radio type.
+class TabletEntryBar final : public QObject {
+public:
+    TabletEntryBar(QScrollArea* scroll, QWidget* manualPage, QHBoxLayout* row, QLabel* status,
+                   QPushButton* diagnostics, QPushButton* connectButton, QPushButton* save)
+        : QObject(row->parentWidget()), m_scroll(scroll), m_manualPage(manualPage),
+          m_bar(row->parentWidget()), m_status(status), m_idleText(status->text()),
+          m_diagnostics(diagnostics), m_connect(connectButton), m_save(save)
+    {
+        auto makeButton = [this, row](int index, const QString& name, const QString& text) {
+            auto* button = new QPushButton(text, m_bar);
+            button->setObjectName(name);
+            button->setAccessibleName(text);
+            button->setMinimumSize(80, 48);
+            button->setAutoDefault(false);
+            button->setFocusPolicy(Qt::NoFocus); // A tap must leave focus in the editor.
+            row->insertWidget(index, button);
+            return button;
+        };
+        m_previous = makeButton(0, QStringLiteral("connectionPreviousField"), tr("Previous"));
+        m_next = makeButton(1, QStringLiteral("connectionNextField"), tr("Next"));
+        m_done = makeButton(2, QStringLiteral("connectionDoneEditing"), tr("Done"));
+        m_done->setAccessibleDescription(tr("Dismiss the keyboard without saving or connecting."));
+        connect(m_previous, &QPushButton::clicked, this, [this] { step(-1); });
+        connect(m_next, &QPushButton::clicked, this, [this] { step(1); });
+        connect(m_done, &QPushButton::clicked, this, [this] { finish(); });
+        for (auto* editor : scroll->widget()->findChildren<QLineEdit*>()) {
+            if (editor->isReadOnly()) { continue; }
+            editor->installEventFilter(this);
+            auto* field = control(editor);
+            if (field != editor) {
+                field->installEventFilter(this);
+                editor->setMinimumHeight(0); // The outer control owns the touch target.
+                if (qobject_cast<QAbstractSpinBox*>(field)) { editor->setTextMargins(8, 0, 8, 0); }
+            }
+            m_fields.append(field);
+        }
+        auto* keyboard = QGuiApplication::inputMethod();
+        // Qt's iOS keyboard handler checks the caret immediately after this
+        // signal and translates the whole app if it still looks covered.
+        connect(keyboard, &QInputMethod::keyboardRectangleChanged, this, &TabletEntryBar::refresh);
+        connect(keyboard, &QInputMethod::visibleChanged, this, &TabletEntryBar::schedule);
+        connect(keyboard, &QInputMethod::animatingChanged, this, &TabletEntryBar::schedule);
+        connect(qApp, &QApplication::focusChanged, this, [this](QWidget* from, QWidget* to) {
+            if (m_scroll && (m_scroll->isAncestorOf(from) || m_scroll->isAncestorOf(to))) { schedule(); }
+        });
+        m_bar->window()->installEventFilter(this);
+        m_scroll->viewport()->installEventFilter(this);
+        m_manualPage->installEventFilter(this);
+        refresh();
+    }
+
+private:
+    static QWidget* control(QWidget* widget)
+    {
+        if (qobject_cast<QLineEdit*>(widget)) {
+            auto* parent = widget->parentWidget();
+            if (qobject_cast<QComboBox*>(parent) || qobject_cast<QAbstractSpinBox*>(parent)) {
+                return parent;
+            }
+        }
+        return widget;
+    }
+
+    QList<QWidget*> visibleFields() const
+    {
+        // Use visual order, independent of the order controls were constructed.
+        QList<QWidget*> result;
+        for (QWidget* candidate : m_fields) {
+            if (candidate && candidate->isVisible() && candidate->isEnabled()) {
+                result.append(candidate);
+            }
+        }
+        std::stable_sort(result.begin(), result.end(), [this](QWidget* a, QWidget* b) {
+            return a->mapTo(m_scroll, QPoint()).y() < b->mapTo(m_scroll, QPoint()).y();
+        });
+        return result;
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (!m_scroll) { return false; }
+        if (watched == m_bar->window() || watched == m_scroll->viewport() || watched == m_manualPage) {
+            if (event->type() == QEvent::Resize || event->type() == QEvent::Show
+                || event->type() == QEvent::Hide || event->type() == QEvent::Move) {
+                schedule();
+            }
+            return false;
+        }
+        if (event->type() == QEvent::InputMethodQuery && !m_querying) {
+            auto* query = static_cast<QInputMethodQueryEvent*>(event);
+            if (query->queries().testFlag(Qt::ImEnterKeyType)) {
+                // iOS queries the return label together with the input hints.
+                // Preserve the editor's answers, especially for secure input.
+                QScopedValueRollback<bool> guard(m_querying, true);
+                QApplication::sendEvent(watched, query);
+                const auto fields = visibleFields();
+                const auto index = fields.indexOf(control(static_cast<QWidget*>(watched)));
+                const bool more = index >= 0 && index + 1 < fields.size();
+                query->setValue(Qt::ImEnterKeyType, more ? Qt::EnterKeyNext : Qt::EnterKeyDone);
+                return true;
+            }
+        }
+        if (event->type() == QEvent::KeyPress) {
+            auto* key = static_cast<QKeyEvent*>(event);
+            if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
+                && !QApplication::activePopupWidget()) {
+                step(1);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void finish()
+    {
+        QGuiApplication::inputMethod()->commit();
+        if (auto* focus = m_bar->window()->focusWidget()) { focus->clearFocus(); }
+        QGuiApplication::inputMethod()->hide();
+        schedule();
+    }
+
+    void step(int direction)
+    {
+        const auto fields = visibleFields();
+        const auto index = fields.indexOf(control(m_bar->window()->focusWidget()));
+        if (index < 0) { return; }
+        auto* dest = fields.value(index + direction);
+        if (!dest) {
+            if (direction > 0) { finish(); }
+            return;
+        }
+        QGuiApplication::inputMethod()->commit();
+        reveal(dest);
+        dest->setFocus(direction > 0 ? Qt::TabFocusReason : Qt::BacktabFocusReason);
+        QGuiApplication::inputMethod()->show();
+    }
+
+    void reveal(QWidget* field)
+    {
+        // Leave room for one nearby row, so the next field is tappable too.
+        auto* viewport = m_scroll->viewport();
+        const int margin = qBound(0, (viewport->height() - field->height()) / 2, 66);
+        const int y = field->mapTo(viewport, QPoint()).y();
+        const int limit = viewport->height() - field->height() - margin;
+        auto* bar = m_scroll->verticalScrollBar();
+        const int row = bar->value() + y;
+        // On rotation back to portrait, restore the instructions when the
+        // current field and the following row both fit below them.
+        bar->setValue(row <= limit ? 0 : row - qBound(margin, y, qMax(margin, limit)));
+    }
+
+    void schedule()
+    {
+        if (m_pending) { return; }
+        m_pending = true;
+        QTimer::singleShot(0, this, [this] {
+            m_pending = false;
+            refresh();
+        });
+    }
+
+    void refresh()
+    {
+        if (!m_scroll || m_refreshing) { return; }
+        QScopedValueRollback<bool> updating(m_refreshing, true);
+        auto* window = m_bar->window();
+        auto* field = control(window->focusWidget());
+        const auto fields = visibleFields();
+        const auto index = fields.indexOf(field);
+        const bool typing = index >= 0;
+        const bool manual = m_manualPage->isVisibleTo(window);
+        // Never cover a live connection result or validation error with a hint.
+        if (m_status->text() == m_idleText || m_status->text() == m_fieldHint) {
+            m_fieldHint = typing ? tr("Field %1 of %2  ·  %3").arg(index + 1).arg(fields.size())
+                                       .arg(field->accessibleName()) : m_idleText;
+            m_status->setText(m_fieldHint);
+        }
+        m_bar->setVisible(manual || typing);
+        m_diagnostics->setVisible(manual && !typing);
+        m_connect->setVisible(manual);
+        m_save->setVisible(manual);
+        for (auto* button : {m_previous, m_next, m_done}) { button->setVisible(typing); }
+        m_previous->setEnabled(index > 0);
+        m_previous->setAccessibleDescription(m_previous->isEnabled() ? tr("Go to the previous field.") : tr("First field."));
+        m_next->setEnabled(typing && index + 1 < fields.size());
+        m_next->setAccessibleDescription(m_next->isEnabled() ? tr("Go to the next field.") : tr("Last field."));
+
+        auto* body = m_bar->parentWidget();
+        auto* keyboard = QGuiApplication::inputMethod();
+        const QRect keys = keyboard->keyboardRectangle().toAlignedRect();
+        const QRect screen = window->screen()->geometry();
+        // iOS can translate the whole view to reveal the caret. A docked
+        // keyboard's height stays stable even while its local origin moves.
+        const bool docked = window->isActiveWindow() && keyboard->isVisible()
+            && keys.width() >= screen.width() * 3 / 4 && keys.height() > 0;
+        const int bottom = body->mapToGlobal(QPoint(0, body->height())).y();
+        const int top = screen.bottom() + 1 - keys.height();
+        const int inset = docked ? qBound(0, bottom - top + 6, qMax(0, body->height() - 164)) : 0;
+        body->layout()->setContentsMargins(0, 0, 0, inset);
+        body->layout()->activate();
+        if (typing) {
+            reveal(field);
+            if (window->isActiveWindow() && field == qApp->focusObject()) {
+                // Scrolling moves an ancestor, so the editor doesn't receive
+                // the move event that normally updates the native caret.
+                const QPoint origin = field->mapTo(window, QPoint());
+                keyboard->setInputItemTransform(QTransform::fromTranslate(origin.x(), origin.y()));
+                keyboard->update(Qt::ImCursorRectangle | Qt::ImEnterKeyType);
+            }
+        }
+    }
+
+    QPointer<QScrollArea> m_scroll;
+    QWidget* m_manualPage;
+    QWidget* m_bar;
+    QLabel* m_status;
+    const QString m_idleText;
+    QString m_fieldHint;
+    QPushButton *m_diagnostics, *m_connect, *m_save, *m_previous, *m_next, *m_done;
+    QList<QPointer<QWidget>> m_fields;
+    bool m_querying = false;
+    bool m_pending = false;
+    bool m_refreshing = false;
+};
+
 void prepareProfileEntry(QDialog* dialog)
 {
+    prepareTabletControls(dialog);
     prepareTouchTextEntries(dialog);
     auto* filter = new ProfileSubmitFilter(dialog);
     for (QComboBox* combo : dialog->findChildren<QComboBox*>()) { combo->installEventFilter(filter); }
@@ -355,7 +603,12 @@ QCheckBox {
 // theme rather than setStyleSheet(), which would resolve nothing.
 void applyStyle(QWidget* widget, const QString& style)
 {
-    AetherSDR::ThemeManager::instance().applyStyleSheet(widget, style);
+    QString sheet = style;
+    if (tabletUiEnabled()) {
+        sheet.replace(QStringLiteral("font-size: 11px"), QStringLiteral("font-size: 14px"));
+        sheet.replace(QStringLiteral("font-size: 12px"), QStringLiteral("font-size: 14px"));
+    }
+    AetherSDR::ThemeManager::instance().applyStyleSheet(widget, sheet);
 }
 
 QJsonObject loadRoutedProfiles()
@@ -658,7 +911,7 @@ QString normalizedStatus(QString status)
 }
 
 ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscovery)
-    : CanonWindow(tr("Connect to a radio"), parent), m_remoteDiscovery(remoteDiscovery)
+    : CanonWindow(tr("Connect to a radio"), parent, Kind::Dialog, true), m_remoteDiscovery(remoteDiscovery)
 {
     setObjectName(QStringLiteral("connectionPanel"));
     setAccessibleName(tr("Connect to Radio"));
@@ -670,7 +923,15 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
 
     theme::setContainer(this, QStringLiteral("canon/connection"));
     applyCanonSheet(bodyWidget(), [] {
-        return QString::fromLatin1(kConnectionStyle) + canonIndicatorRules();
+        QString style = QString::fromLatin1(kConnectionStyle) + canonIndicatorRules();
+        if (tabletUiEnabled()) {
+            style += QStringLiteral("QLabel, QGroupBox, QCheckBox { font-size: 15px; }"
+                                    "QLineEdit, QComboBox, QSpinBox, QPushButton, QToolButton { font-size: 16px; }"
+                                    "QLineEdit { selection-background-color: {{color.canon.control}};"
+                                    " selection-color: {{color.canon.ink}}; }"
+                                    "QCheckBox::indicator { width: 28px; height: 28px; }");
+        }
+        return style;
     });
     const QString editStyle =
         "QLineEdit { border: 1px solid {{color.canon.lineHi}}; border-radius: 4px; padding: 4px 6px; "
@@ -679,12 +940,17 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
     // Uses the shared ComboStyle (themed, real painted arrow). The override is
     // for row height: these rows are 30 px vs the 22 px applet combos the
     // template was shaped for, so the text needs a larger inset.
-    const QString comboExtraRules =
+    QString comboExtraRules =
         "QComboBox { padding: 4px 8px; }"
         // Pin the drop-down to the BORDER box. Without this it inherits the
         // padding above and floats inward, detached from the frame's right edge.
         "QComboBox::drop-down { subcontrol-origin: border;"
         " subcontrol-position: top right; width: 22px; border: none; }";
+    if (tabletUiEnabled()) {
+        comboExtraRules += QStringLiteral("QComboBox::drop-down { width: 48px; }"
+                                          "QComboBox:focus { border-color: {{color.canon.aqua}}; }"
+                                          "QComboBox { padding: 1px 8px; }");
+    }
 
     // The Icom credential fields are plain QLineEdits and inherit no combo
     // styling. Uses theme tokens through ThemeManager so they follow theme
@@ -714,9 +980,11 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
     outer->setSpacing(0);
 
     // Canon header in place of a title bar, fixed above the scrolling body.
-    auto* header = makeCanonHeader(tr("Connect to a radio"));
-    header->setContentsMargins(14, 12, 14, 4);
-    outer->addWidget(header);
+    if (!tabletUiEnabled()) {
+        auto* header = makeCanonHeader(tr("Connect to a radio"));
+        header->setContentsMargins(14, 12, 14, 4);
+        outer->addWidget(header);
+    }
 
     auto* content = new QWidget(this);
     content->setObjectName(QStringLiteral("connectionBodyContent"));
@@ -1048,7 +1316,7 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
     manualForm->setSpacing(10);
 
     constexpr int kManualLabelWidth = 96;
-    constexpr int kManualFieldHeight = 30;
+    const int kManualFieldHeight = tabletUiEnabled() ? 48 : 30;
     // Every row's label, so the column can be squared up once they all exist.
     //
     // setMinimumWidth() alone did NOT give a column. With a Fixed size policy Qt
@@ -1067,6 +1335,7 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
         row->setContentsMargins(0, 0, 0, 0);
         row->setSpacing(12);
         auto* label = new QLabel(labelText, rowWidget);
+        if (tabletUiEnabled()) { label->setBuddy(field); }
         label->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         label->setMinimumHeight(kManualFieldHeight);
@@ -1133,12 +1402,21 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
     m_web888PortSpin->setAccessibleDescription(tr("Receiver HTTP port, from 1 to 65535. Usually 8073."));
     m_web888PortSpin->setRange(1, 65535);
     m_web888PortSpin->setValue(8073);
-    ThemeManager::instance().applyStyleSheet(m_web888PortSpin,
+    QString portStyle = QStringLiteral(
         "QSpinBox { border: 1px solid {{color.background.2}}; border-radius: 2px; "
         "padding: 0; background: {{color.background.1}}; color: {{color.text.primary}}; }"
         "QSpinBox:focus { border-color: {{color.accent.bright}}; }"
         "QSpinBox QLineEdit { border: none; padding: 0 8px; margin: 0; "
         "background: transparent; color: {{color.text.primary}}; }");
+    if (tabletUiEnabled()) {
+        // In Qt 6.12 a styled spin box cuts off the editor at x=0 when
+        // its zero-width buttons are right-aligned.
+        portStyle += QStringLiteral(
+            "QSpinBox::up-button, QSpinBox::down-button { subcontrol-position: center left; }"
+            "QSpinBox { selection-background-color: {{color.canon.control}};"
+            " selection-color: {{color.canon.ink}}; }");
+    }
+    applyStyle(m_web888PortSpin, portStyle);
     m_web888PortRow = addManualRow(QStringLiteral("Web-888 port:"), m_web888PortSpin);
     m_web888PasswordEdit = new QLineEdit(manualGroup);
     m_web888PasswordEdit->setObjectName(QStringLiteral("connectionWeb888Password"));
@@ -1253,9 +1531,22 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
         tr("The network password configured on the radio. Stored in the operating "
            "system keychain, never in the settings file."));
     m_manualIcomPassEdit->setEchoMode(QLineEdit::Password);
-    m_manualIcomPassEdit->setPlaceholderText(tr("Radio network password"));
+    m_manualIcomPassEdit->setPlaceholderText(tabletUiEnabled()
+        ? tr("Required unless saved in Keychain") : tr("Radio network password"));
     ThemeManager::instance().applyStyleSheet(m_manualIcomPassEdit, lineEditStyle);
     m_manualIcomPassRow = addManualRow(QStringLiteral("Icom password:"), m_manualIcomPassEdit);
+    if (tabletUiEnabled()) {
+        auto* state = new QLabel(m_manualIcomPassRow);
+        state->setObjectName(QStringLiteral("connectionIcomPasswordState"));
+        m_manualIcomPassRow->layout()->addWidget(state);
+        const auto updateState = [this, state] {
+            const bool empty = m_manualIcomPassEdit->text().isEmpty();
+            state->setText(empty ? tr("Check on connect")
+                : m_icomPasswordPrefilled ? tr("Saved") : tr("Entered"));
+        };
+        connect(m_manualIcomPassEdit, &QLineEdit::textChanged, state, updateState);
+        updateState();
+    }
 
 
     // The RS-BA1 transport is always three UDP ports: control, CI-V and audio.
@@ -1287,6 +1578,7 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
            "two ports for CI-V and audio."));
     m_manualIcomBasePortSpin->setRange(1, IcomSettings::maximumBasePort());
     m_manualIcomBasePortSpin->setValue(IcomSettings::controlPort());
+    if (tabletUiEnabled()) { applyStyle(m_manualIcomBasePortSpin, portStyle); }
     m_manualIcomBasePortSpin->setToolTip(
         tr("First of three sequential UDP ports: control, CI-V, audio"));
     m_manualIcomPortCustomRow =
@@ -1407,7 +1699,16 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
     auto* saveManual = new QPushButton(tr("Save connection"), manualGroup);
     saveManual->setObjectName(QStringLiteral("connectionSaveManual"));
     manualActionRow->addWidget(saveManual);
-    manualGroupLayout->addLayout(manualActionRow);
+    if (tabletUiEnabled()) {
+        auto* actions = new QWidget(bodyWidget());
+        actions->setObjectName(QStringLiteral("connectionTabletActions"));
+        manualActionRow->setContentsMargins(12, 6, 12, 6);
+        actions->setLayout(manualActionRow);
+        outer->addWidget(actions);
+        actions->hide();
+    } else {
+        manualGroupLayout->addLayout(manualActionRow);
+    }
 
     m_manualResultLabel = makeWrappedLabel(QString(), kHintLabelStyle);
     // Always laid out, even when empty. A word-wrapped QLabel reports a
@@ -1419,7 +1720,17 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
     m_manualResultLabel->setMinimumHeight(36);
     m_manualResultLabel->setAlignment(Qt::AlignLeft | Qt::AlignTop);
     m_manualResultLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::MinimumExpanding);
-    manualGroupLayout->addWidget(m_manualResultLabel);
+    if (tabletUiEnabled()) {
+        outer->insertWidget(outer->count() - 1, m_manualResultLabel);
+        m_manualResultLabel->setContentsMargins(12, 0, 12, 0);
+        m_manualResultLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+        m_manualResultLabel->hide();
+        connect(m_modeStack, &QStackedWidget::currentChanged, this, [this](int index) {
+            m_manualResultLabel->setVisible(index == ManualMode && !m_manualResultLabel->text().isEmpty());
+        });
+    } else {
+        manualGroupLayout->addWidget(m_manualResultLabel);
+    }
 
     m_manualAdvancedToggle = new QToolButton(manualGroup);
     m_manualAdvancedToggle->setObjectName(QStringLiteral("connectionManualAdvancedToggle"));
@@ -1657,24 +1968,12 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
 
     connect(m_manualConnectBtn, &QPushButton::clicked,
             this, &ConnectionPanel::onManualConnectClicked);
-    connect(m_manualIpEdit, &QLineEdit::returnPressed,
-            this, &ConnectionPanel::onManualConnectClicked);
-    connect(m_web888PasswordEdit, &QLineEdit::returnPressed,
-            this, &ConnectionPanel::onManualConnectClicked);
-    // Enter connects from the credential fields too. Without this the Icom path
-    // was the one family where the keyboard could not finish the job: the
-    // operator types the address, tabs to user and password — the two fields
-    // only an Icom shows — and Enter did nothing, because only the address
-    // field was wired. Typing a password and pressing Enter is what everyone
-    // does; it should not be the one gesture that requires the mouse.
-    connect(m_manualIcomUserEdit, &QLineEdit::returnPressed,
-            this, &ConnectionPanel::onManualConnectClicked);
-    connect(m_manualIcomPassEdit, &QLineEdit::returnPressed,
-            this, &ConnectionPanel::onManualConnectClicked);
-    connect(m_manualNrspUserEdit, &QLineEdit::returnPressed,
-            this, &ConnectionPanel::onManualConnectClicked);
-    connect(m_manualNrspPassEdit, &QLineEdit::returnPressed,
-            this, &ConnectionPanel::onManualConnectClicked);
+    if (!tabletUiEnabled()) {
+        for (auto* field : {m_manualIpEdit, m_web888PasswordEdit, m_manualIcomUserEdit,
+                            m_manualIcomPassEdit, m_manualNrspUserEdit, m_manualNrspPassEdit}) {
+            connect(field, &QLineEdit::returnPressed, this, &ConnectionPanel::onManualConnectClicked);
+        }
+    }
     connect(m_manualIpEdit, &QLineEdit::textChanged, m_manualNrspPassEdit, &QLineEdit::clear);
     connect(m_manualIpEdit, &QLineEdit::textChanged,
             this, &ConnectionPanel::onManualIpChanged);
@@ -1745,19 +2044,37 @@ ConnectionPanel::ConnectionPanel(QWidget* parent, RemoteDiscovery remoteDiscover
     // first time fitToScreen() asks for one. The height floor this used to set
     // is gone: the manual page is still the tallest of the three, but overflow
     // now belongs to the scroll area rather than to the top-level minimum.
-    prepareTabletControls(this);
     refitToContent();
     setMinimumSize(kSafeMinimumWidth, kSafeMinimumHeight);
     resize(kPreferredWidth, kPreferredHeight);
 
     buildWorkspace(root);
+    // The location, saved radio and account actions are built last.
+    prepareTabletControls(this);
     prepareTouchTextEntries(this);
+    if (tabletUiEnabled()) {
+        for (auto* combo : m_bodyContent->findChildren<QComboBox*>()) {
+            prepareTabletCombo(combo);
+        }
+        for (auto* spin : m_bodyContent->findChildren<QAbstractSpinBox*>()) {
+            spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+            // Qt paints the port digits with the embedded editor's own palette.
+            if (auto* editor = spin->findChild<QLineEdit*>()) {
+                applyStyle(editor, QStringLiteral(
+                    "QLineEdit { color: {{color.canon.ink}}; background: {{color.canon.control}};"
+                    " selection-color: {{color.canon.ink}}; selection-background-color: {{color.canon.control}};"
+                    " border: none; padding: 0; margin: 0; }"));
+            }
+        }
+        new TabletEntryBar(m_bodyScroll, manualPage, manualActionRow, m_statusLabel,
+                           manualDiagnosticsBtn, m_manualConnectBtn, saveManual);
+    }
     setConnected(false);
     setCurrentMode(WorkspaceMode);
     updateLocalPageState();
     updateSmartLinkUi();
     updateManualAdvancedVisibility();
-    FramelessResizer::install(this);
+    if (!tabletUiEnabled()) { FramelessResizer::install(this); }
 }
 
 bool ConnectionPanel::event(QEvent* e)
@@ -2380,12 +2697,13 @@ void ConnectionPanel::setManualMessage(const QString& text, bool error)
         // Cleared, not hidden: the label keeps its reserved height so the rows
         // above it do not shift (and overlap) when a message comes and goes.
         m_manualResultLabel->clear();
+        if (tabletUiEnabled()) { m_manualResultLabel->hide(); }
         return;
     }
 
     m_manualResultLabel->setText(text);
     applyStyle(m_manualResultLabel, QString::fromLatin1(error ? kErrorLabelStyle : kInfoLabelStyle));
-    m_manualResultLabel->setVisible(true);
+    m_manualResultLabel->setVisible(!tabletUiEnabled() || m_modeStack->currentIndex() == ManualMode);
     // A long message wraps to more lines than the reserved height covers.
     refitToContent();
     if (error && !m_startupProbe && !m_attemptTarget.isEmpty()) { emit connectionNeedsAttention(text); }
@@ -3315,8 +3633,8 @@ void ConnectionPanel::updateManualFamilyHints()
                 const bool stillBound = currentIcomBinding() == binding
                     && (legacy ? legacyIcomCredentialUsable() : boundIcomCredentialId() == boundId);
                 if (stillBound && m_manualIcomPassEdit->text().isEmpty() && !password.isEmpty()) {
-                    m_manualIcomPassEdit->setText(password);
                     m_icomPasswordPrefilled = true;
+                    m_manualIcomPassEdit->setText(password);
                 }
             });
         }

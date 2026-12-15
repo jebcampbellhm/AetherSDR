@@ -1,10 +1,10 @@
 #include "VfoWidget.h"
 #include "DspAdvancedControls.h"
+#include "TabletUi.h"
 #include "AudioButtonIcon.h"
 
 #include <QList>
 #include <QPair>
-#include <QScopeGuard>
 #include "ControlAvailabilityRegistry.h"
 #include "AntennaChoiceGate.h"
 #include "StationAntennaMenu.h"
@@ -969,7 +969,7 @@ void VfoWidget::buildUI()
     m_closeSliceBtn->setStyleSheet(sliceBtnStyle +
         "QPushButton { color: #c8d8e8; }"
         "QPushButton:hover { background: rgba(204,32,32,180); color: #ffffff; }");
-    m_closeSliceBtn->show();
+    m_closeSliceBtn->setVisible(!tabletUiEnabled());
     connect(m_closeSliceBtn, &QPushButton::clicked, this, [this] {
         emit closeSliceRequested();
     });
@@ -979,7 +979,7 @@ void VfoWidget::buildUI()
     m_lockVfoBtn->setCheckable(true);
     m_lockVfoBtn->setStyleSheet(sliceBtnStyle +
         "QPushButton:checked { background: rgba(255,100,100,80); }");
-    m_lockVfoBtn->show();
+    m_lockVfoBtn->setVisible(!tabletUiEnabled());
     connect(m_lockVfoBtn, &QPushButton::toggled, this, [this](bool locked) {
         m_lockVfoBtn->setText(locked ? "\xF0\x9F\x94\x92" : "\xF0\x9F\x94\x93");
         emit lockToggled(locked);
@@ -994,7 +994,7 @@ void VfoWidget::buildUI()
     m_recordBtn->setStyleSheet(sliceBtnStyle +
         "QPushButton { color: #c06060; }"
         "QPushButton:checked { color: #ff2020; background: rgba(255,50,50,110); }");
-    m_recordBtn->show();
+    m_recordBtn->setVisible(!tabletUiEnabled());
     connect(m_recordBtn, &QPushButton::clicked, this, [this](bool checked) {
         emit recordToggled(checked);
     });
@@ -1020,11 +1020,12 @@ void VfoWidget::buildUI()
     m_playBtn->setCheckable(true);
     m_playBtn->setEnabled(false);
     m_playBtn->setToolTip("Play recorded audio");
+    m_playBtn->setAccessibleDescription(tr("Record audio before playing it."));
     m_playBtn->setStyleSheet(sliceBtnStyle +
         "QPushButton { color: #60a070; }"
         "QPushButton:checked { color: #30d050; background: rgba(50,200,80,110); }"
         "QPushButton:disabled { color: #484848; background: rgba(255,255,255,15); }");
-    m_playBtn->show();
+    m_playBtn->setVisible(!tabletUiEnabled());
     connect(m_playBtn, &QPushButton::clicked, this, [this](bool checked) {
         emit playToggled(checked);
     });
@@ -3460,22 +3461,22 @@ void VfoWidget::setCollapsed(bool collapsed)
                 btnX = pos().x() + WIDGET_W + gap;
 
             int btnY = pos().y();
-            if (m_closeSliceBtn && !m_hiddenBeforeCollapse.contains(m_closeSliceBtn)) {
+            if (!tabletUiEnabled() && m_closeSliceBtn && !m_hiddenBeforeCollapse.contains(m_closeSliceBtn)) {
                 m_closeSliceBtn->show();
                 m_closeSliceBtn->move(btnX, btnY);
                 btnY += btnSize + gap;
             }
-            if (m_lockVfoBtn && !m_hiddenBeforeCollapse.contains(m_lockVfoBtn)) {
+            if (!tabletUiEnabled() && m_lockVfoBtn && !m_hiddenBeforeCollapse.contains(m_lockVfoBtn)) {
                 m_lockVfoBtn->show();
                 m_lockVfoBtn->move(btnX, btnY);
                 btnY += btnSize + gap;
             }
-            if (m_recordBtn && !m_hiddenBeforeCollapse.contains(m_recordBtn)) {
+            if (!tabletUiEnabled() && m_recordBtn && !m_hiddenBeforeCollapse.contains(m_recordBtn)) {
                 m_recordBtn->show();
                 m_recordBtn->move(btnX, btnY);
                 btnY += btnSize + gap;
             }
-            if (m_playBtn && !m_hiddenBeforeCollapse.contains(m_playBtn)) {
+            if (!tabletUiEnabled() && m_playBtn && !m_hiddenBeforeCollapse.contains(m_playBtn)) {
                 m_playBtn->show();
                 m_playBtn->move(btnX, btnY);
             }
@@ -5675,8 +5676,10 @@ void VfoWidget::setPlayOn(bool on)
 
 void VfoWidget::setPlayEnabled(bool enabled)
 {
-    if (m_playBtn)
+    if (m_playBtn) {
         m_playBtn->setEnabled(enabled);
+        m_playBtn->setAccessibleDescription(enabled ? QString() : tr("Record audio before playing it."));
+    }
 }
 
 void VfoWidget::beginDirectEntry(QString source)
@@ -6676,6 +6679,19 @@ void VfoWidget::updateFilterHighlight()
         return;
     }
 
+    // The tablet pane shows the exact cuts next to the presets. A nearby
+    // width can have different edges, especially after a manual adjustment.
+    if (tabletUiEnabled() && m_radioFilterWidths.isEmpty()) {
+        for (int i = 0; i < m_filterBtns.size(); ++i) {
+            const auto edges = m_filterCustomLo[i] != INT_MIN
+                ? ModeFilters::Edges{m_filterCustomLo[i], m_filterCustomHi[i]}
+                : ModeFilters::edgesForWidth(m_slice->mode(), m_filterWidths[i],
+                    {m_slice->diguOffset(), m_slice->diglOffset(), m_slice->rttyShift()});
+            const QSignalBlocker block(m_filterBtns[i]);
+            m_filterBtns[i]->setChecked(edges.lo == m_slice->filterLow() && edges.hi == m_slice->filterHigh());
+        }
+        return;
+    }
     const int width = m_slice->filterHigh() - m_slice->filterLow();
     int bestIdx = -1, bestDist = INT_MAX;
     for (int i = 0; i < m_filterWidths.size(); ++i) {
@@ -6878,18 +6894,21 @@ void VfoWidget::syncAutoAgcThreshold()
 void VfoWidget::syncSqlVisuals()
 {
     if (!m_sqlBtn || !m_sqlSlider) return;
-    const auto describeThreshold = qScopeGuard([this] {
-        if (!m_exclusiveSquelch || !m_sqlSlider->isEnabled()
-            || (m_slice && m_slice->externalReceiveReplacementActive())) { return; }
-        const auto& sql = *m_exclusiveSquelch;
-        const bool automatic = mirrorsRxAppletSql() && m_rxApplet->sqlMode() == RxApplet::SqlMode::Auto;
-        const QString description = automatic
-            ? tr("Auto squelch: margin in dB above the measured spectrum noise floor (%1)").arg(sql.unit)
-            : tr("Squelch 0–100 maps to %1–%2 %3. A signal above this threshold opens audio.")
-                .arg(sql.offsetDb).arg(sql.offsetDb + 100 * sql.dbPerStep).arg(sql.unit);
+    const auto describeThreshold = [this](QString description) {
+        if (!m_sqlSlider->isEnabled()) {
+            description = !m_sqlBtn->isEnabled() && !m_sqlBtn->accessibleDescription().isEmpty()
+                ? m_sqlBtn->accessibleDescription() : tr("Turn on squelch to adjust its threshold.");
+        } else if (m_exclusiveSquelch && !(m_slice && m_slice->externalReceiveReplacementActive())) {
+            const auto& sql = *m_exclusiveSquelch;
+            const bool automatic = mirrorsRxAppletSql() && m_rxApplet->sqlMode() == RxApplet::SqlMode::Auto;
+            description = automatic
+                ? tr("Auto squelch: margin in dB above the measured spectrum noise floor (%1)").arg(sql.unit)
+                : tr("Squelch 0–100 maps to %1–%2 %3. A signal above this threshold opens audio.")
+                    .arg(sql.offsetDb).arg(sql.offsetDb + 100 * sql.dbPerStep).arg(sql.unit);
+        }
         m_sqlSlider->setToolTip(description);
         m_sqlSlider->setAccessibleDescription(description);
-    });
+    };
     // An unavailable button carries the registry's mode reason; leave it.
     const bool sqlReasonOwned = m_filterAvailability
         && m_filterAvailability->stateOf(m_sqlBtn) == ControlAvailability::Unavailable;
@@ -6935,7 +6954,7 @@ void VfoWidget::syncSqlVisuals()
                 m_sqlSlider->setEnabled(m_sqlBtn->isEnabled());
                 break;
             }
-            m_sqlSlider->setToolTip(
+            describeThreshold(
                 standaloneSqlMode() == LocalSqlMode::Auto
                     ? QStringLiteral("Auto SQL margin (5-20 dB). dB above "
                                      "the measured noise floor where the "
@@ -6970,7 +6989,7 @@ void VfoWidget::syncSqlVisuals()
         m_sqlSlider->setRange(0, manualSqlMaximum());
         m_sqlSlider->setValue(clampManualSqlLevel(level));
         m_sqlSlider->setEnabled(m_sqlBtn->isEnabled() && on);
-        m_sqlSlider->setToolTip(m_slice && m_slice->externalReceiveReplacementActive()
+        describeThreshold(m_slice && m_slice->externalReceiveReplacementActive()
             ? QStringLiteral("Kiwi SQL threshold (0-99, mapped to a signed "
                              "dB offset from the receiver noise floor). "
                              "Increase to require a stronger signal before "
@@ -7034,7 +7053,7 @@ void VfoWidget::syncSqlVisuals()
         m_sqlSlider->setRange(0, m_rxApplet->sqlManualMaximum());
         m_sqlSlider->setValue(m_rxApplet->sqlManualLevel());
         m_sqlSlider->setEnabled(m_sqlBtn->isEnabled());
-        m_sqlSlider->setToolTip(m_slice && m_slice->externalReceiveReplacementActive()
+        describeThreshold(m_slice && m_slice->externalReceiveReplacementActive()
             ? QStringLiteral("Kiwi SQL threshold (0-99, mapped to a signed "
                              "dB offset from the receiver noise floor). "
                              "Increase to require a stronger signal before "
@@ -7049,7 +7068,7 @@ void VfoWidget::syncSqlVisuals()
         m_sqlSlider->setRange(5, 20);
         m_sqlSlider->setValue(m_rxApplet->autoSqlMarginDb());
         m_sqlSlider->setEnabled(m_sqlBtn->isEnabled());
-        m_sqlSlider->setToolTip(
+        describeThreshold(
             QStringLiteral("Auto SQL margin (5-20 dB). dB above the measured "
                            "noise floor where the squelch gate opens."));
         if (m_sqlValueLbl)
@@ -7058,7 +7077,7 @@ void VfoWidget::syncSqlVisuals()
     }
     case RxApplet::SqlMode::Off:
         m_sqlSlider->setEnabled(false);
-        m_sqlSlider->setToolTip(
+        describeThreshold(
             QStringLiteral("Squelch threshold. Increase to require a stronger "
                            "signal before audio opens."));
         break;
@@ -7839,6 +7858,11 @@ void VfoWidget::setRadeCallsign(const QString& callsign)
     }
 }
 #endif
+
+QList<QPushButton*> VfoWidget::tabletReceiverActions() const
+{
+    return {m_recordBtn.data(), m_playBtn.data(), m_closeSliceBtn.data()};
+}
 
 void VfoWidget::reparentFlagSatellites(QWidget* newParent)
 {

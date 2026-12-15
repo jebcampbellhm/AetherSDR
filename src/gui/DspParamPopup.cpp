@@ -28,8 +28,8 @@ static const QString kPopupStyle = QStringLiteral(
     "  border-radius: 3px; padding: 3px 8px; font-size: 11px; }"
     "QPushButton:hover { background: rgba(0, 112, 192, 180); border: 1px solid #0090e0; }");
 
-DspParamPopup::DspParamPopup(QWidget* parent)
-    : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint)
+DspParamPopup::DspParamPopup(QWidget* parent, bool embedded)
+    : QWidget(parent, embedded ? Qt::WindowFlags(Qt::Widget) : Qt::Popup | Qt::FramelessWindowHint)
 {
     setObjectName("DspParamPopup");
     if (tabletUiEnabled()) {
@@ -37,10 +37,10 @@ DspParamPopup::DspParamPopup(QWidget* parent)
     } else {
         setStyleSheet(kPopupStyle);
     }
-    setAttribute(Qt::WA_DeleteOnClose);
+    setAttribute(Qt::WA_DeleteOnClose, !embedded);
     const int availableWidth = parent ? parent->window()->width()
         : QGuiApplication::primaryScreen()->availableGeometry().width();
-    setMinimumWidth(tabletUiEnabled() ? qBound(280, availableWidth - 24, 440) : 220);
+    if (!embedded) { setMinimumWidth(tabletUiEnabled() ? qBound(280, availableWidth - 24, 440) : 220); }
 
     m_layout = new QVBoxLayout(this);
     m_layout->setContentsMargins(10, 8, 10, 8);
@@ -166,8 +166,8 @@ void DspParamPopup::finalize(std::function<void()> onMore, std::function<void()>
 
     auto* moreBtn = new QPushButton("AetherDSP Settings...");
     connect(moreBtn, &QPushButton::clicked, this, [this, onMore]() {
-        if (onMore) onMore();
-        close();
+        if (isWindow()) { close(); }
+        if (onMore) { onMore(); }
     });
     btnRow->addWidget(moreBtn);
 
@@ -180,9 +180,13 @@ void DspParamPopup::finalize(std::function<void()> onMore, std::function<void()>
 
     m_layout->addLayout(btnRow);
     if (tabletUiEnabled()) {
-        auto* done = new QPushButton(tr("Done"), this);
-        connect(done, &QPushButton::clicked, this, &QWidget::close);
-        m_layout->addWidget(done);
+        if (isWindow()) {
+            auto* done = new QPushButton(tr("Done"), this);
+            connect(done, &QPushButton::clicked, this, &QWidget::close);
+            m_layout->addWidget(done);
+        } else {
+            moreBtn->setText(tr("Full settings"));
+        }
         prepareTabletControls(this);
     }
 }

@@ -141,6 +141,8 @@ class QSystemTrayIcon;
 class QStackedWidget;
 
 namespace AetherSDR {
+class TabletToolPane;
+class CopyAssistPanel;
 class MonitorAudioRouter;
 
 enum class RadioSliceSelectionSource;
@@ -424,12 +426,19 @@ protected:
     void keyReleaseEvent(QKeyEvent* event) override;
     bool eventFilter(QObject* obj, QEvent* event) override;
 
-private slots:
+private:
     void setupTabletUi();
+    void showTabletTool(const QString& id, const QString& title, QWidget* content, bool keep = false);
+    void closeTabletTool();
+    bool tabletToolOpen(const QString& id) const;
+    void showTabletBands();
+    void showTabletFilters();
+    void showTabletMore();
     void showTabletFrequencyEntry();
     void showTabletReceiver();
     void showTabletNoiseReduction();
 
+private slots:
     // Radio/connection events
     void onConnectionStateChanged(bool connected);
     void adjustCatPortCounts(bool connected);  // called from onConnectionStateChanged
@@ -763,6 +772,12 @@ private:
     void updateTxAudioPathNotice(); // MainWindow_DspApplets.cpp
     bool txMicChainReady() const;   // MainWindow_DspApplets.cpp
     void refreshTxMicReadyIndicators(); // MainWindow_DspApplets.cpp
+    void toggleDspRecording();
+#ifdef Q_OS_IOS
+    void setIOSMicrophoneUse(IOSMicUse use, bool on);
+    void cancelIOSVoiceTests();
+    IOSMicRequests m_iosMicRequests;
+#endif
     void noticeVoiceKeyWithoutInput(); // MainWindow_DspApplets.cpp
     NoInputVoiceKeyNotice m_noInputVoiceKeyNotice;
     // Binds the Flex-shaped voice controls — PROC and its NOR/DX/DX+ level — to
@@ -1819,6 +1834,7 @@ private:
     TitleBar*         m_titleBar{nullptr};
     ::QSizeGrip*      m_sizeGrip{nullptr};
     QSplitter*        m_splitter{nullptr};
+    TabletToolPane* m_tabletPane{nullptr};
     PanadapterStack*  m_panStack{nullptr};
     // Workspace canvas (RFC #4887 phase 3) — created in wireWorkspaceCanvas()
     // (MainWindow_Workspace.cpp).  When canvas mode is on, m_workspaceCanvas
@@ -1956,6 +1972,7 @@ private:
     QSystemTrayIcon* m_trayIcon{nullptr};
     QPointer<Ax25HfPacketDecodeDialog> m_ax25HfPacketDecodeDialog;
 #ifdef AETHER_ASR_ENABLED
+    QPointer<CopyAssistPanel> m_tabletTranscript;
     QPointer<CopyAssistController> m_copyAssistController;
     QPointer<PanadapterApplet> m_copyAssistApplet;
     QMetaObject::Connection m_copyAssistFreqConn; // active-slice retune → clear decode

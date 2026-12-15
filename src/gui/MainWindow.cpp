@@ -49,6 +49,7 @@
 #include "PanadapterApplet.h"
 #ifdef AETHER_ASR_ENABLED
 #include "CopyAssistController.h"
+#include "CopyAssistPanel.h"
 #endif
 #include "PanadapterStack.h"
 #include "PanSliceTitle.h"
@@ -5311,7 +5312,11 @@ void MainWindow::audioStartTx(const QHostAddress& addr, quint16 port)
 
 void MainWindow::audioStopTx()
 {
+#ifdef Q_OS_IOS
+    QMetaObject::invokeMethod(m_audio, &AudioEngine::stopIOSRadioCapture);
+#else
     QMetaObject::invokeMethod(m_audio, &AudioEngine::stopTxStream);
+#endif
 }
 
 void MainWindow::setupAudioDeviceChangeMonitor()
@@ -10479,14 +10484,11 @@ void MainWindow::toggleAetherialStrip()
         // PUDU monitor record / play — same toggle logic as the docked
         // ClientChainApplet.
         connect(m_aetherialStrip, &AetherialAudioStrip::monitorRecordClicked,
-                this, [this]() {
-            if (m_finalMonitor->isRecording()) {
-                m_finalMonitor->stopRecording();
-            } else {
-                if (m_finalMonitor->isPlaying()) m_finalMonitor->stopPlayback();
-                m_finalMonitor->startRecording();
-            }
-        });
+                this, &MainWindow::toggleDspRecording);
+#ifdef Q_OS_IOS
+        connect(m_aetherialStrip->finalOutputPanel(), &StripFinalOutputPanel::testToneRequested,
+                this, [this](bool on) { setIOSMicrophoneUse(IOSMicUse::Tone, on); });
+#endif
         connect(m_aetherialStrip, &AetherialAudioStrip::monitorPlayClicked,
                 this, [this]() {
             if (m_finalMonitor->isPlaying()) m_finalMonitor->stopPlayback();
@@ -10833,8 +10835,8 @@ void MainWindow::updateToolsMenuState()
     }
 #ifdef AETHER_ASR_ENABLED
     if (m_copyAssistAction) {
-        const bool copyVisible = m_copyAssistApplet
-            && m_copyAssistApplet->isCopyAssistVisible();
+        const bool copyVisible = tabletToolOpen(QStringLiteral("copy"))
+            || (m_copyAssistApplet && m_copyAssistApplet->isCopyAssistVisible());
         m_copyAssistAction->setEnabled(
             m_asrIndicator && (m_asrIndicator->isEnabled() || copyVisible));
         m_copyAssistAction->setChecked(copyVisible);
@@ -11101,6 +11103,11 @@ void MainWindow::updateKeyerAvailability()
             asrSlice
             && m_bandRecallSelection.isActive(asrSlice->panId(),
                                               QDateTime::currentMSecsSinceEpoch());
+        if (m_tabletTranscript && shouldAutoHideCopyAssist(
+                m_tabletTranscript->isAsrEnabled(), asrSlice != nullptr,
+                asrSlice ? asrSlice->mode() : QString(), bandRecallInFlight)) {
+            m_tabletTranscript->setAsrEnabled(false);
+        }
         if (shouldAutoHideCopyAssist(
                 m_copyAssistApplet && m_copyAssistApplet->isCopyAssistVisible(),
                 asrSlice != nullptr,
@@ -11305,7 +11312,7 @@ void MainWindow::showNr2ParamPopup(const QPoint& globalPos)
 void MainWindow::showNr4ParamPopup(const QPoint& globalPos)
 {
     auto& s = AppSettings::instance();
-    auto* popup = new DspParamPopup(this);
+    auto* popup = new DspParamPopup(this, tabletUiEnabled());
 
     popup->addSlider("Reduction (dB)", 0, 400,
         static_cast<int>(s.value("NR4ReductionAmount", "10.0").toFloat() * 10),
@@ -11364,7 +11371,11 @@ void MainWindow::showNr4ParamPopup(const QPoint& globalPos)
         nullptr  // Reset handled by individual control resetters
     );
 
-    popup->showAt(globalPos);
+    if (tabletUiEnabled()) {
+        showTabletTool(QStringLiteral("dsp"), tr("NR4 settings"), popup);
+    } else {
+        popup->showAt(globalPos);
+    }
 }
 
 void MainWindow::showDfnrParamPopup(const QPoint& globalPos)

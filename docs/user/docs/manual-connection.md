@@ -39,12 +39,16 @@ fields for the radio's streaming account. The password is not saved. See
 
 ## Using Connect by IP
 
+On iPad, choose the radio type and use **Next** and **Previous** to move
+between fields with the keyboard open. **Done** closes the keyboard and
+leaves the form open. Tap **Connect by IP** when you are ready.
+
 ### Connecting to a Web-888
 
 Choose **Web-888**, enter its IP address and HTTP port (usually **8073**),
 then enter its user password if needed. Leave the password blank to use the
-saved password or connect without one. Click **Connect by IP**, or press Enter
-in the password field. The receiver opens directly with one receive slice
+saved password or connect without one. Select **Connect by IP**. On desktop
+you can also press Enter in the password field. The receiver opens directly with one receive slice
 and one spectrum/waterfall; no Demo session is needed. Passwords are saved
 only in the operating system keychain after an accepted connection.
 
@@ -186,7 +190,8 @@ not yet saved across removal or restart.
 Use **Listen to:** to choose **Primary radio**, one additional receiver, or
 **Off**. Only that radio feeds the main speaker route; changing the selection
 discards queued audio from the previous choice. Removing the selected receiver
-sets the selector to **Off**. Adding a receiver does not change the selection.
+sets the selector to **Off**. The status reads **Monitoring off** until you
+select another source. Adding a receiver does not change the selection.
 The existing **PC Audio** switch must also be on; choosing a radio does not turn
 it on. Decoder/recording feeds keep their own radio source. A selected additional
 receiver can play while the primary radio is disconnected; primary reconnects

@@ -343,24 +343,36 @@ int main(int argc, char** argv)
         expect(panel.fontPx() == 8, "font size clamps to 8 px min");
     }
 
-    // Maximum formatted values must fit even when the touch toolbar scrolls.
+    // Every adjustment must fit inside the pane, even with the longest units.
     const QByteArray previousTablet = qgetenv("AETHER_TABLET_UI");
     qputenv("AETHER_TABLET_UI", "1");
     {
         CopyAssistPanel tablet;
+        tablet.enableButton()->click();
+        tablet.show();
+        tablet.hide();
+        expect(tablet.isAsrEnabled() && tablet.enableButton()->text() == QStringLiteral("Stop"),
+               "hiding a tablet transcript preserves the explicit Start choice");
+        tablet.enableButton()->click();
+        expect(!tablet.isAsrEnabled() && tablet.enableButton()->text() == QStringLiteral("Start"),
+               "the explicit Stop action turns transcription off");
         tablet.setBufferMs(20000);
         tablet.setSensitivity(100);
         tablet.setSilenceMs(2000);
-        for (const int width : {820, 1180}) {
-            tablet.resize(width, 320);
+        auto* adjust = tablet.findChild<QPushButton*>(QStringLiteral("tabletTranscriptAdjust"));
+        expect(adjust != nullptr, "tablet has transcript adjustments");
+        if (adjust) { adjust->click(); }
+        for (const int width : {360, 393, 820, 1180}) {
+            tablet.resize(width, 480);
             tablet.show();
             app.processEvents();
             for (const QString& text : {QStringLiteral("20 s"), QStringLiteral("100%"), QStringLiteral("2000 ms")}) {
                 QLabel* value = nullptr;
                 for (auto* label : tablet.findChildren<QLabel*>())
                     if (label->text() == text) value = label;
-                expect(value && value->width() >= value->sizeHint().width(),
-                       "tablet tuning value and unit fit in portrait and landscape");
+                expect(value && value->isVisible() && value->width() >= value->sizeHint().width()
+                       && value->mapTo(&tablet, QPoint(value->width(), 0)).x() <= width,
+                       "tablet tuning value and unit fit inside the visible pane");
             }
         }
     }

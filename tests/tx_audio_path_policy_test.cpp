@@ -1,4 +1,5 @@
 #include "gui/TxAudioPathPolicy.h"
+#include "platform/ios/IOSMicrophone.h"
 
 #include <cstdio>
 
@@ -128,7 +129,52 @@ int main()
         }
     };
 
-    // Which NoInputDevice text is shown.
+    IOSMicRequests requests;
+    const auto first = requests.change(IOSMicUse::Primary);
+    const auto record = requests.change(IOSMicUse::Monitor);
+    checkBool("independent DSP test preserves primary request",
+              requests.current(IOSMicUse::Primary, first), true);
+    requests.change(IOSMicUse::Primary);
+    checkBool("old permission callback cannot reopen a deselected primary",
+              requests.current(IOSMicUse::Primary, first), false);
+    checkBool("primary change does not cancel a live test",
+              requests.current(IOSMicUse::Monitor, record), true);
+    requests.change(IOSMicUse::Monitor);
+    checkBool("cancelled recording ignores a late permission grant",
+              requests.current(IOSMicUse::Monitor, record), false);
+
+    IOSMicAccess mic;
+    const auto countOpens = [&mic] {
+        int attempts = 0;
+        for (int i = 0; i < 297; ++i) {
+            if (mic.beginOpen()) { ++attempts; }
+        }
+        return attempts;
+    };
+    checkBool("297 receive updates never open the iPad mic", countOpens() == 0, true);
+    mic.set(IOSMicUse::Primary, true);
+    checkBool("one failed open cannot loop on 297 updates", countOpens() == 1, true);
+    mic.set(IOSMicUse::Primary, true);
+    checkBool("repeated designation does not renew a failed attempt", mic.beginOpen(), false);
+    mic.rearm();
+    checkBool("a new input allows just one retry", countOpens() == 1, true);
+    mic.set(IOSMicUse::Primary, false);
+    mic.rearm();
+    checkBool("changing devices cannot reauthorize a disabled mic", mic.beginOpen(), false);
+    mic.set(IOSMicUse::Monitor, true);
+    checkBool("a DSP recording opens input locally", mic.beginOpen() && !mic.primary(), true);
+    mic.set(IOSMicUse::Tone, true);
+    mic.set(IOSMicUse::Monitor, false);
+    checkBool("test tone retains only local input", mic.testing() && !mic.primary(), true);
+    mic.set(IOSMicUse::Tone, false);
+    checkBool("playing back a clip needs no capture", mic.wanted(), false);
+    mic.set(IOSMicUse::Primary, true);
+    mic.set(IOSMicUse::Monitor, true);
+    mic.set(IOSMicUse::Monitor, false);
+    checkBool("ending a recording preserves an authorized primary", mic.primary(), true);
+    mic = {};
+    checkBool("disconnect clears all microphone uses", mic.beginOpen(), false);
+
     // HL2 shape: micSelection is forced to PC. Icom shape: it stays "MIC".
     RadioCapabilities hl2;
     hl2.canTransmit = true;

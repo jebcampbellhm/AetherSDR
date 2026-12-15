@@ -234,12 +234,17 @@ CopyAssistPanel::CopyAssistPanel(QWidget* parent)
     // A checkable button (not a checkbox) whose label shows the state
     // (Enabled/Disabled); the app layer gives it the applet-toggle style so the
     // enabled state reads as a distinct colour.
-    m_enable = new QPushButton(tr("Disabled"), this);
+    m_enable = new QPushButton(tabletUiEnabled() ? tr("Start") : tr("Disabled"), this);
     m_enable->setCheckable(true);
     m_enable->setAccessibleName(tr("Enable Copy Assist"));
     m_enable->setToolTip(tr("Transcribe received voice to text"));
     connect(m_enable, &QPushButton::toggled, this, [this](bool on) {
-        m_enable->setText(on ? tr("Enabled") : tr("Disabled"));
+        if (tabletUiEnabled()) {
+            m_enable->setText(on ? tr("Stop") : tr("Start"));
+            m_enable->setAccessibleName(on ? tr("Stop transcription") : tr("Start transcription"));
+        } else {
+            m_enable->setText(on ? tr("Enabled") : tr("Disabled"));
+        }
         emit enableToggled(on);
     });
     controls->addWidget(m_enable);
@@ -254,10 +259,21 @@ CopyAssistPanel::CopyAssistPanel(QWidget* parent)
     connect(m_settings, &QPushButton::clicked, this, &CopyAssistPanel::settingsRequested);
     controls->addWidget(m_settings);
 
-    controls->addSpacing(40); // gap between the settings button and the sliders
+    const bool tablet = tabletUiEnabled();
+    auto* options = tablet ? new QWidget(this) : nullptr;
+    auto* optionRows = tablet ? new QVBoxLayout(options) : nullptr;
+    const auto sliderRow = [controls, optionRows] {
+        if (!optionRows) {
+            controls->addSpacing(40);
+            return controls;
+        }
+        auto* row = new QHBoxLayout;
+        optionRows->addLayout(row);
+        return row;
+    };
 
     // Compact inline tuning sliders on the same row (mirrors the CW decode bar).
-    m_buffer = addSliderInline(controls, tr("Buffer:"), tr("Decode buffer seconds"),
+    m_buffer = addSliderInline(sliderRow(), tr("Buffer:"), tr("Decode buffer seconds"),
                                1, 20, 20, &m_bufferValue);
     // Left-align so the value hugs the slider instead of sitting at the far right
     // of its fixed-width box.
@@ -268,8 +284,7 @@ CopyAssistPanel::CopyAssistPanel(QWidget* parent)
         emit bufferMsChanged(s * 1000);
     });
 
-    controls->addSpacing(40); // gap between the tuning controls
-    m_sensitivity = addSliderInline(controls, tr("Sens:"), tr("VAD sensitivity percent"),
+    m_sensitivity = addSliderInline(sliderRow(), tr("Sens:"), tr("VAD sensitivity percent"),
                                     1, 100, 80, &m_sensitivityValue);
     m_sensitivityValue->setAlignment(Qt::AlignLeft | Qt::AlignVCenter); // hug the slider
     m_sensitivityValue->setText(tr("%1%").arg(m_sensitivity->value()));
@@ -278,8 +293,7 @@ CopyAssistPanel::CopyAssistPanel(QWidget* parent)
         emit sensitivityChanged(pct);
     });
 
-    controls->addSpacing(40); // gap between the tuning controls
-    m_silence = addSliderInline(controls, tr("Silence:"), tr("Silence duration milliseconds"),
+    m_silence = addSliderInline(sliderRow(), tr("Silence:"), tr("Silence duration milliseconds"),
                                 100, 2000, 300, &m_silenceValue);
     m_silence->setSingleStep(50);
     m_silenceValue->setText(tr("%1 ms").arg(m_silence->value()));
@@ -288,19 +302,21 @@ CopyAssistPanel::CopyAssistPanel(QWidget* parent)
         emit silenceMsChanged(ms);
     });
 
-    controls->addStretch(1);
+    auto* textControls = tablet ? new QHBoxLayout : controls;
+    if (tablet) { optionRows->addLayout(textControls); }
+    else { controls->addStretch(1); }
 
     // Transcript font size (mirrors the CW decode bar's A-/A+).
     auto* fontDown = new QPushButton(tr("A−"), this);
     fontDown->setToolTip(tr("Smaller transcript text"));
     fontDown->setAccessibleName(tr("Decrease transcript font size"));
     connect(fontDown, &QPushButton::clicked, this, [this] { adjustFont(-1); });
-    controls->addWidget(fontDown);
+    textControls->addWidget(fontDown);
     auto* fontUp = new QPushButton(tr("A+"), this);
     fontUp->setToolTip(tr("Larger transcript text"));
     fontUp->setAccessibleName(tr("Increase transcript font size"));
     connect(fontUp, &QPushButton::clicked, this, [this] { adjustFont(1); });
-    controls->addWidget(fontUp);
+    textControls->addWidget(fontUp);
 
     // Newline-on-silence toggle (↵). When on, each utterance (emitted when the
     // VAD detects end-of-speech silence) starts on a fresh line. Checkable, and
@@ -314,7 +330,7 @@ CopyAssistPanel::CopyAssistPanel(QWidget* parent)
         renderPreview();
         emit newlineOnSilenceChanged(on);
     });
-    controls->addWidget(m_newline);
+    textControls->addWidget(m_newline);
 
     // Context-carry toggle (RFC #4818). When on, each decode is conditioned on the
     // previous confident segment's text for continuity across boundaries. Here on
@@ -328,7 +344,7 @@ CopyAssistPanel::CopyAssistPanel(QWidget* parent)
                                   "the next one; a pause or Clear starts fresh. (whisper model only)"));
     m_contextCarry->setAccessibleName(tr("Carry context across segments"));
     connect(m_contextCarry, &QPushButton::toggled, this, &CopyAssistPanel::contextCarryToggled);
-    controls->addWidget(m_contextCarry);
+    textControls->addWidget(m_contextCarry);
 
     m_clear = new QPushButton(tr("Clear"), this);
     m_clear->setAccessibleName(tr("Clear transcript"));
@@ -338,21 +354,20 @@ CopyAssistPanel::CopyAssistPanel(QWidget* parent)
     });
     controls->addWidget(m_clear);
 
-    // No close button: the panel is shown/hidden by the status-bar "ASR" toggle.
-
-    if (tabletUiEnabled()) {
-        auto* toolbar = new QWidget(this);
-        toolbar->setLayout(controls);
-        auto* scroll = new QScrollArea(this);
-        scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setWidgetResizable(true);
-        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        scroll->setFixedHeight(80);
-        scroll->setWidget(toolbar);
-        QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
-        root->addWidget(scroll);
-    } else {
-        root->addLayout(controls);
+    root->addLayout(controls);
+    if (tablet) {
+        m_enable->setAccessibleName(tr("Start transcription"));
+        m_settings->setText(tr("Settings"));
+        auto* adjust = new QPushButton(tr("Adjust"), this);
+        adjust->setObjectName(QStringLiteral("tabletTranscriptAdjust"));
+        adjust->setAccessibleName(tr("Adjust transcript timing and text"));
+        adjust->setCheckable(true);
+        controls->insertWidget(1, adjust);
+        controls->setSpacing(6);
+        optionRows->setContentsMargins(0, 0, 0, 0);
+        options->hide();
+        connect(adjust, &QPushButton::toggled, options, &QWidget::setVisible);
+        root->addWidget(options);
     }
 
     // --- Transcript (mirrors the CW decode QTextEdit) -----------------------
@@ -464,11 +479,12 @@ QSlider* CopyAssistPanel::addSliderInline(QHBoxLayout* bar, const QString& label
     auto* slider = new QSlider(Qt::Horizontal, this);
     slider->setRange(lo, hi);
     slider->setValue(value);
-    slider->setFixedWidth(90); // compact, like the CW decode bar's sliders
+    if (tabletUiEnabled()) { slider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed); }
+    else { slider->setFixedWidth(90); }
     slider->setAccessibleName(accessibleName);
     bar->addWidget(slider);
     auto* valueLabel = new QLabel(this);
-    valueLabel->setMinimumWidth(tabletUiEnabled() ? 0 : 44);
+    valueLabel->setMinimumWidth(tabletUiEnabled() ? 78 : 44);
     // Keep the complete value and unit visible when the tablet toolbar scrolls.
     // Preferred allows QLabel to shrink below its size hint (e.g. "2000 ms").
     valueLabel->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);

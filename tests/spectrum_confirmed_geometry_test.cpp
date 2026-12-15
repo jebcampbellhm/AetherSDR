@@ -41,6 +41,9 @@
 #include <QVariant>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QLabel>
+#include <QInputMethodQueryEvent>
+#include <QTest>
 #include <QPointer>
 #include <QGestureRecognizer>
 #include <QPinchGesture>
@@ -73,6 +76,7 @@ struct StationWorkspaceTestAccess {
     static void add(StationWorkspace& workspace, const RadioInfo& info) { workspace.addReceiver(info, {}); }
     static void open(StationWorkspace& workspace, int id) { workspace.showConnect(id); }
     static RadioStation& station(StationWorkspace& workspace) { return workspace.m_station; }
+    static void monitor(StationWorkspace& workspace, int source) { workspace.selectMonitor(source); }
     static ConnectionPanel* form(StationWorkspace& workspace) { return workspace.m_connection; }
     static StationReceiverPanel* panel(StationWorkspace& workspace, int id) { return workspace.m_panels.value(id); }
 };
@@ -159,6 +163,10 @@ struct SpectrumOffscreenTestAccess {
     // One in-window slice-drag tune step: edgePanTuneRequested with the
     // centre unchanged.
     static int carrierX(const SpectrumWidget& widget, double mhz) { return widget.mhzToX(mhz); }
+    static QRect tabletGrip(const SpectrumWidget& widget) {
+        return widget.tabletSliceGrip(*widget.activeOverlay());
+    }
+    static bool dragActive(const SpectrumWidget& widget) { return widget.anyDragActive(); }
     static void sliceDragTuneStep(SpectrumWidget& widget, int x) {
         widget.driveVfoDragTune(x, "test");
     }
@@ -660,6 +668,7 @@ static int runStationDisplayIsolation()
     primary.prepareForShutdown(); first.prepareForShutdown(); second.prepareForShutdown();
 
     // Identical per-radio stream IDs must still address different view owners.
+    qputenv("AETHER_TABLET_UI", "1");
     RadioSession firstRadio, secondRadio;
     QString fixtureError;
     check(firstRadio.radioModel().automationApplySliceFixture(0, QStringLiteral("A"), &fixtureError),
@@ -699,6 +708,7 @@ static int runStationDisplayIsolation()
         // its delivery. The old PanadapterModel deliberately stays alive.
         auto delayedGesture = std::unique_ptr<QThread>(QThread::create([firstView] {
             emit firstView->frequencyClicked(14.100000);
+            emit firstView->edgePanTuneRequested(14.100, 14.102);
         }));
         delayedGesture->start(); delayedGesture->wait();
         const QPointer<SpectrumWidget> retiredView(firstView);
@@ -716,6 +726,10 @@ static int runStationDisplayIsolation()
         const int beforeCurrentGesture = tuneIntents;
         emit replacementView->frequencyClicked(14.101000);
         check(tuneIntents == beforeCurrentGesture + 1, "current waterfall still sends its own receive-tuning intent");
+        emit replacementView->edgePanTuneRequested(replacement.centerMhz(), 14.104);
+        check(tuneIntents == beforeCurrentGesture + 2, "tablet drags reach the owning receiver");
+        emit secondView->edgePanTuneRequested(secondPan.centerMhz(), 14.105);
+        check(tuneIntents == beforeCurrentGesture + 2, "a different radio cannot take over the gesture");
         const int beforeReuse = tuneIntents;
         auto reusedModelGesture = std::unique_ptr<QThread>(QThread::create([replacementView] {
             emit replacementView->frequencyClicked(14.102000);
@@ -1203,8 +1217,134 @@ static int runTabletStationLayout()
                   "tablet receiver preview saved");
         }
     }
+    QWidget spectrumHost;
+    SliceModel tabletSlice(0);
+    VfoWidget flag(&spectrumHost);
+    const auto actions = flag.tabletReceiverActions();
+    check(actions.size() == 3, "the receiver pane has record, play and close actions");
+    for (auto* action : actions) {
+        check(action && action->isHidden(), "small floating receiver controls are retired on tablet");
+    }
+    tabletSlice.setMode(QStringLiteral("USB"));
+    flag.setSlice(&tabletSlice);
+    check(!flag.filterPresetButtons().isEmpty() && flag.canAdjustReceiveFilter(100, 2500),
+          "USB exposes the receiver's filter presets and adjustable edges");
+    if (!flag.filterPresetButtons().isEmpty()) {
+        auto* preset = flag.filterPresetButtons().first();
+        preset->click();
+        const int low = tabletSlice.filterLow();
+        const int high = tabletSlice.filterHigh();
+        check(preset->isChecked() && low < high, "selecting a preset reflects the actual passband");
+        tabletSlice.setFilterWidth(low + 50, high + 50);
+        check(!preset->isChecked(), "offset cuts do not highlight a preset of the same width");
+    }
+    flag.setRadioFilterWidths({3000, 2400, 1800});
+    check(flag.filterPresetButtons().size() == 3 && !flag.canAdjustReceiveFilter(100, 2450),
+          "a fixed-width radio only offers its own three choices");
+    auto* status = workspace.findChild<QLabel*>(QStringLiteral("stationMonitorStatus"));
+    StationWorkspaceTestAccess::monitor(workspace, -1);
+    check(status && status->text() == QStringLiteral("Monitoring off"), "Off overrides receive availability");
+    workspace.resize(820, 560);
+    QCoreApplication::processEvents();
+    check(status && status->text() == QStringLiteral("Monitoring off"), "rotation preserves the monitor status");
+    StationWorkspaceTestAccess::monitor(workspace, 0);
+    check(status && status->text().contains(QStringLiteral("disconnected")),
+          "an offline primary receiver does not claim audio is active");
     ConnectionPanel discovery;
     discovery.addDemoRadio();
+    discovery.show();
+    QCoreApplication::processEvents();
+    for (const auto* id : {"connectionAddRadio", "connectionWorkspaceConnect", "connectionRadioOptions",
+                           "connectionSettingsToggle", "connectionNearbyRadios"}) {
+        auto* button = discovery.findChild<QAbstractButton*>(QString::fromLatin1(id));
+        check(button && button->height() >= 44 && button->width() >= 44, id);
+    }
+    if (auto* add = discovery.findChild<QPushButton*>(QStringLiteral("connectionAddRadio"))) {
+        add->click();
+        auto* family = discovery.findChild<QComboBox*>(QStringLiteral("connectionManualRadioType"));
+        if (family) { family->setCurrentText(QStringLiteral("Icom (network)")); }
+        QCoreApplication::processEvents();
+        auto* actions = discovery.findChild<QWidget*>(QStringLiteral("connectionTabletActions"));
+        auto* save = discovery.findChild<QPushButton*>(QStringLiteral("connectionSaveManual"));
+        auto* connect = discovery.findChild<QPushButton*>(QStringLiteral("connectionManualConnectButton"));
+        check(actions && actions->isVisible() && save && connect
+              && actions->isAncestorOf(save) && actions->isAncestorOf(connect)
+              && actions->rect().contains(save->geometry()) && actions->rect().contains(connect->geometry()),
+              "Icom actions stay together outside the scrolling form");
+        auto* previous = discovery.findChild<QPushButton*>("connectionPreviousField");
+        auto* next = discovery.findChild<QPushButton*>("connectionNextField");
+        auto* done = discovery.findChild<QPushButton*>("connectionDoneEditing");
+        auto* name = discovery.findChild<QLineEdit*>("connectionManualName");
+        auto* ip = discovery.findChild<QComboBox*>("connectionManualIpCombo");
+        auto* user = discovery.findChild<QLineEdit*>("connectionManualIcomUser");
+        auto* password = discovery.findChild<QLineEdit*>("connectionManualIcomPassword");
+        auto* scroll = discovery.findChild<QScrollArea*>("connectionBodyScrollArea");
+        if (!family || !previous || !next || !done || !name || !ip || !user || !password || !scroll) {
+            check(false, "tablet entry controls are present");
+            return 1;
+        }
+        QSignalSpy attempts(&discovery, &ConnectionPanel::explicitConnectionRequested);
+        discovery.activateWindow();
+        discovery.resize(760, 380);
+        name->setFocus();
+        const auto settle = [] {
+            QCoreApplication::processEvents();
+            QCoreApplication::processEvents();
+        };
+        settle();
+        const auto enter = [&](QWidget* from, QWidget* to) {
+            QInputMethodQueryEvent query(Qt::ImEnterKeyType | Qt::ImHints);
+            QApplication::sendEvent(from, &query);
+            check(query.value(Qt::ImEnterKeyType).toInt() == (to ? Qt::EnterKeyNext : Qt::EnterKeyDone),
+                  "the software keyboard reports Next or Done for the active field");
+            if (from == password) {
+                check(query.value(Qt::ImHints).toInt() & Qt::ImhHiddenText, "return label preserves secure entry");
+            }
+            QTest::keyClick(from, Qt::Key_Return);
+            settle();
+            check(discovery.focusWidget() == to, "Return follows the visible input rows");
+            if (to) {
+                const QRect field(to->mapTo(scroll->viewport(), QPoint()), to->size());
+                check(scroll->viewport()->rect().contains(field), "the focused row clears the fixed action bar");
+            }
+        };
+        check(!previous->isEnabled() && next->isEnabled(), "first row only advances");
+        enter(name, ip);
+        enter(ip, user);
+        next->click();
+        settle();
+        check(password->hasFocus() && !next->isEnabled(), "Next stops at the last Icom field");
+        for (auto* button : {previous, next, done, connect, save}) {
+            check(button && button->isVisible() && button->height() >= 44 && button->width() >= 44
+                  && actions->rect().contains(button->geometry()), "touch actions fit while editing");
+        }
+        previous->click();
+        settle();
+        check(user->hasFocus(), "Previous returns to the Icom username");
+        enter(user, password);
+        enter(password, nullptr);
+        check(!next->isVisible() && save->isVisible(), "Done leaves the form open");
+        family->setCurrentText(QStringLiteral("SDRplay nRSP-ST"));
+        ip->setFocus();
+        settle();
+        enter(ip, discovery.findChild<QLineEdit*>("connectionManualNrspUser"));
+        done->click();
+        settle();
+        check(!done->isVisible(), "Done ends editing without leaving the page");
+#ifdef HAVE_WEBSOCKETS
+        family->setCurrentText(QStringLiteral("Web-888"));
+        ip->setFocus();
+        settle();
+        auto* port = discovery.findChild<QWidget*>("connectionWeb888Port");
+        enter(ip, port);
+        auto* editor = port ? port->findChild<QLineEdit*>() : nullptr;
+        check(editor && editor->width() >= 44 && editor->height() >= 44,
+              "the Web-888 port editor itself is large enough to tap");
+        if (port) { enter(port, discovery.findChild<QLineEdit*>("connectionWeb888Password")); }
+#endif
+        check(attempts.isEmpty(), "entry navigation never requests a radio connection");
+    }
+    discovery.hide();
     const auto radios = discovery.automationLocalRadios();
     if (radios.isEmpty()) { return 1; }
     RadioInfo info = radios.first();
@@ -1252,6 +1392,61 @@ int runReceiveWindowDragSteps()
     for (bool tablet : {false, true}) {
         qputenv("AETHER_TABLET_UI", tablet ? "1" : "0");
         for (const QSize size : {QSize(820, 1000), QSize(1180, 700)}) {
+            {
+                SpectrumWidget pan;
+                pan.resize(size);
+                pan.setSpectrumFrac(0.4f);
+                pan.setFrequencyRangeImmediate(14.200, 0.012);
+                pan.setSliceOverlay(0, 14.200, 100, 2900, false, true, "USB");
+                QSignalSpy tunes(&pan, &SpectrumWidget::edgePanTuneRequested);
+                QSignalSpy filters(&pan, &SpectrumWidget::filterChangeRequested);
+                QSignalSpy selections(&pan, &SpectrumWidget::sliceClicked);
+                QSignalSpy pans(&pan, &SpectrumWidget::panDragSettled);
+                const auto x = [&](double mhz) { return SpectrumOffscreenTestAccess::carrierX(pan, mhz); };
+                const auto drag = [&](int start, int y, int dx) {
+                    tunes.clear();
+                    filters.clear();
+                    mouse(pan, QEvent::MouseButtonPress, start, y);
+                    mouse(pan, QEvent::MouseMove, start + dx, y);
+                    mouse(pan, QEvent::MouseButtonRelease, start + dx, y);
+                };
+                const int step = x(14.201) - x(14.200);
+                const int waterfallY = size.height() * 3 / 4;
+                drag(x(14.2001), 175, step);
+                if (!tablet) {
+                    check(tunes.isEmpty() && !filters.isEmpty(), "desktop edge resizing remains available");
+                    drag(x(14.200), waterfallY, step);
+                    check(tunes.isEmpty() && filters.isEmpty() && !pans.isEmpty(), "desktop waterfall still pans");
+                } else {
+                    const auto tuned = [&](double expected) {
+                        return filters.isEmpty() && !tunes.isEmpty() && near(tunes.last()[1].toDouble(), expected);
+                    };
+                    check(tuned(14.201), "USB low edge moves the whole slice");
+                    drag(x(14.2029), 175, -step);
+                    check(tuned(14.199), "USB high edge preserves the grab offset");
+                    drag(x(14.2015), waterfallY, step);
+                    check(tuned(14.201) && pans.isEmpty(), "waterfall passband tunes without panning");
+                    check(SpectrumOffscreenTestAccess::tabletGrip(pan).isEmpty(), "wide passband needs no thumb");
+                    pan.setSliceOverlay(0, 14.200, -2900, -100, false, true, "LSB");
+                    drag(x(14.1971), 175, step);
+                    check(tuned(14.201), "LSB outer edge tunes without resizing");
+                    pan.setFrequencyRangeImmediate(14.200, 0.250);
+                    const QRect grip = SpectrumOffscreenTestAccess::tabletGrip(pan);
+                    check(grip.width() >= 48 && grip.height() >= 48
+                          && pan.rect().contains(grip), "zoomed-out grip gives the finger room");
+                    drag(grip.left() + 2, grip.center().y(), x(14.210) - x(14.200));
+                    check(tuned(14.210), "off-centre thumb drag preserves the starting offset");
+                    drag(x(14.200), waterfallY, 2);
+                    check(tunes.isEmpty() && filters.isEmpty(), "a resting finger does not tune");
+                    pan.setSliceOverlay(1, 14.205, -125, 125, false, false, "CW");
+                    drag(x(14.205), 175, x(14.210) - x(14.200));
+                    check(tuned(14.215) && !selections.isEmpty() && selections.last()[0].toInt() == 1,
+                          "the nearer inactive slice activates and tunes in one drag");
+                    drag(x(14.105), waterfallY, 30);
+                    check(tunes.isEmpty() && filters.isEmpty() && !pans.isEmpty(), "empty waterfall still pans");
+                }
+                pan.prepareForShutdown();
+            }
             for (int radioStep : {100, 25}) {
                 auto storage = std::make_unique<SpectrumWidget>();
                 auto& pan = *storage;
@@ -1367,7 +1562,14 @@ int runTabletPinchZoom()
             PinchFrame event(center, scale, finished);
             QApplication::sendEvent(&pan, &event);
         };
+        pan.setSliceOverlay(0, anchorMhz, 100, 2900, false, true, "USB");
+        QSignalSpy cancelled(&pan, &SpectrumWidget::sliceDragCancelled);
+        QSignalSpy tunes(&pan, &SpectrumWidget::edgePanTuneRequested);
+        mouse(pan, QEvent::MouseButtonPress, anchorX, 160);
+        check(SpectrumOffscreenTestAccess::dragActive(pan), "a single finger takes the slice");
         sendPinch(1.0);
+        check(!SpectrumOffscreenTestAccess::dragActive(pan) && cancelled.size() == 1,
+              "the pinch ends tuning even if Qt consumes the first finger's release");
         const double initialSpan = pan.bandwidthMhz();
         sendPinch(1.25);
         sendPinch(1.25);
@@ -1381,6 +1583,8 @@ int runTabletPinchZoom()
         check(near(pan.bandwidthMhz(), finalSpan) && requestedSpan(finalSpan),
               "tablet pinch can widen the span again");
         sendPinch(0.8, true);
+        mouse(pan, QEvent::MouseButtonRelease, anchorX, 160);
+        check(cancelled.size() == 1 && tunes.isEmpty(), "a second finger takes over without retuning");
         check(near(pan.bandwidthMhz(), finalSpan),
               "lifting both fingers does not apply the last zoom step again");
         pan.prepareForShutdown();
@@ -2195,6 +2399,19 @@ int main(int argc, char** argv)
             }
         } counter;
         wf.setConnectionAnimationVisible(false);
+        // Offscreen Qt shows a renderer warning. Its fade repaints the parent
+        // on each animation tick, independently of FFT or waterfall activity.
+        const auto warningAnimating = [&wf]() {
+            for (const auto& entry : wf.overlayMessageSnapshot()) {
+                const auto message = entry.toMap();
+                if (message.value(QStringLiteral("id")) == QStringLiteral("rhi.render-failed")) {
+                    return message.value(QStringLiteral("opacity")).toDouble() < 1.0;
+                }
+            }
+            return false;
+        };
+        for (int i = 0; i < 100 && warningAnimating(); ++i) { pump(20); }
+        check(!warningAnimating(), "offscreen renderer warning has settled");
         pump(100);
         wf.installEventFilter(&counter);
         pump(300);

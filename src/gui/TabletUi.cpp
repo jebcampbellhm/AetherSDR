@@ -20,6 +20,7 @@
 #include <QScrollArea>
 #include <QScroller>
 #include <QSlider>
+#include <QStyledItemDelegate>
 #include <QWidget>
 
 namespace AetherSDR {
@@ -53,7 +54,9 @@ private:
     {
         if (!m_fillParent) return;
         if (m_parentWindow) m_parentWindow->removeEventFilter(this);
-        m_parentWindow = m_window->parentWidget();
+        // A receiver can launch the form from a narrow dock inside the window.
+        auto* parent = m_window->parentWidget();
+        m_parentWindow = parent ? parent->window() : nullptr;
         if (m_parentWindow) m_parentWindow->installEventFilter(this);
     }
 
@@ -83,7 +86,7 @@ void keepTabletWindowOnScreen(QWidget* window, bool fillParent)
     if (tabletUiEnabled()) new TabletWindowFit(window, fillParent);
 }
 
-QWidget* makeTabletPanelHeader(const QString& title, QWidget* panel)
+QWidget* makeTabletPanelHeader(const QString& title, QWidget* panel, QPushButton** closeAction)
 {
     auto* header = new QWidget(panel);
     header->setObjectName(QStringLiteral("tabletPanelHeader"));
@@ -118,7 +121,11 @@ QWidget* makeTabletPanelHeader(const QString& title, QWidget* panel)
     auto& theme = ThemeManager::instance();
     QObject::connect(&theme, &ThemeManager::themeChanged, close, refreshIcon);
     refreshIcon();
-    QObject::connect(close, &QPushButton::clicked, panel, [panel] { panel->window()->close(); });
+    if (closeAction) {
+        *closeAction = close;
+    } else {
+        QObject::connect(close, &QPushButton::clicked, panel, [panel] { panel->window()->close(); });
+    }
     layout->addWidget(close, 0, Qt::AlignTop);
     applyCanonSheet(header, [] { return QStringLiteral(
         "QWidget#tabletPanelHeader { background: {{color.canon.raised}}; }"
@@ -134,13 +141,16 @@ QWidget* makeTabletPanelHeader(const QString& title, QWidget* panel)
 void styleTabletSurface(QWidget* surface)
 {
     applyCanonSheet(surface, [] { return QStringLiteral(
-        "QWidget#tabletHeader, QWidget#tabletDock, QWidget#tabletControls, QWidget#DspParamPopup {"
+        "QWidget#tabletHeader, QWidget#tabletDock, QWidget#tabletControls, QWidget#tabletToolPane, QWidget#DspParamPopup {"
         " background: {{color.canon.raised}}; color: {{color.canon.ink}}; }"
         "QLabel { color: {{color.canon.inkSoft}}; font-size: 15px; }"
         "QPushButton, QComboBox, QLineEdit, QAbstractSpinBox { min-height: 44px;"
         " background: {{color.canon.control}}; color: {{color.canon.ink}};"
         " border: 1px solid {{color.canon.lineHi}}; border-radius: 8px;"
         " padding: 0 10px; font-size: 16px; }"
+        "QPushButton#tabletFrequency { font-size: 26px; font-weight: bold; min-height: 52px;"
+        " color: {{color.canon.ink}}; }"
+        "QLabel#tabletDragStep { color: {{color.canon.cyan}}; font-size: 14px; }"
         "QPushButton:checked, QPushButton:pressed {"
         " border-color: {{color.canon.cyan}}; color: {{color.canon.cyan}}; }"
         "QPushButton:disabled, QComboBox:disabled, QAbstractSpinBox:disabled { color: {{color.canon.muted}}; }"
@@ -160,6 +170,20 @@ void styleTabletSurface(QWidget* surface)
         + QStringLiteral("QCheckBox::indicator, QRadioButton::indicator { width: 28px; height: 28px; }"); });
 }
 
+
+void prepareTabletCombo(QComboBox* combo)
+{
+    // The native popup on iOS can ignore item heights in the combo stylesheet.
+    class TouchItems final : public QStyledItemDelegate {
+    public:
+        using QStyledItemDelegate::QStyledItemDelegate;
+        QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override
+        {
+            return QStyledItemDelegate::sizeHint(option, index).expandedTo(QSize(44, 48));
+        }
+    };
+    if (tabletUiEnabled()) { combo->setItemDelegate(new TouchItems(combo)); }
+}
 
 void prepareTabletControls(QWidget* surface)
 {

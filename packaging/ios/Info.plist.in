@@ -34,7 +34,7 @@
     <key>NSLocalNetworkUsageDescription</key>
     <string>AetherSDR connects directly to your radio for receiver control, spectrum and audio.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>AetherSDR uses the microphone when you choose PC microphone input for transmission.</string>
+    <string>AetherSDR uses the iPad microphone for voice transmission and live DSP tests, including recording your voice for playback.</string>
     <key>UIFileSharingEnabled</key><true/>
     <key>LSSupportsOpeningDocumentsInPlace</key><true/>
 </dict>

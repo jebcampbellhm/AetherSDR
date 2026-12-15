@@ -126,20 +126,35 @@ ClientChainApplet::ClientChainApplet(QWidget* parent) : QWidget(parent)
 
         m_monRecBtn = new QPushButton(QString::fromUtf8("\xe2\x8f\xba"));   // ⏺
         m_monRecBtn->setCheckable(true);
-        m_monRecBtn->setFixedSize(20, 20);
         m_monRecBtn->setEnabled(false);
+#ifdef Q_OS_IOS
+        m_monRecBtn->setFixedSize(44, 44);
+        m_monRecBtn->setAccessibleName(tr("Record processed microphone audio"));
+        m_monRecBtn->setToolTip(tr("Record up to 30 seconds of processed iPad microphone audio for local playback."));
+#else
+        m_monRecBtn->setFixedSize(20, 20);
         m_monRecBtn->setToolTip(
             "Record up to 30 s of post-PooDoo™ TX audio (MIC must be set "
             "to PC and DAX off).  Click again to stop; playback starts "
             "automatically.");
+#endif
         connect(m_monRecBtn, &QPushButton::clicked, this, [this]() {
+#ifdef Q_OS_IOS
+            // The permission dialog and input open are asynchronous.
+            m_monRecBtn->setChecked(m_monRecording);
+#endif
             emit monitorRecordClicked();
         });
         row->addWidget(m_monRecBtn);
 
         m_monPlayBtn = new QPushButton(QString::fromUtf8("\xe2\x96\xb6")); // ▶
         m_monPlayBtn->setCheckable(true);
+#ifdef Q_OS_IOS
+        m_monPlayBtn->setFixedSize(44, 44);
+        m_monPlayBtn->setAccessibleName(tr("Play processed microphone audio"));
+#else
         m_monPlayBtn->setFixedSize(20, 20);
+#endif
         m_monPlayBtn->setEnabled(false);
         m_monPlayBtn->setToolTip(
             "Play back the captured PooDoo™ audio.  Click again to "
@@ -327,6 +342,7 @@ void ClientChainApplet::setMonitorRecording(bool on)
         m_monRecBtn->setChecked(on);
     }
     if (on) {
+        m_monHasRecording = false;
         m_monRecPulseDim = false;
         if (m_monRecPulse) m_monRecPulse->start();
     } else if (m_monRecPulse) {
@@ -397,8 +413,12 @@ void ClientChainApplet::updateMonitorButtonEnables()
     // Play: enabled when we have a recording AND we're not mid-record.
     //   - While playing, stays enabled so the user can click to cancel.
     if (m_monRecBtn) {
-        const bool en = m_monRecording
-            || (m_micReady && !m_monPlaying);
+#ifdef Q_OS_IOS
+        // The iPad can capture a local DSP sample without a radio mic route.
+        const bool en = !m_monPlaying;
+#else
+        const bool en = m_monRecording || (m_micReady && !m_monPlaying);
+#endif
         m_monRecBtn->setEnabled(en);
     }
     if (m_monPlayBtn) {

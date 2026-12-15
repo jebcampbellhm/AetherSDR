@@ -6371,6 +6371,10 @@ add_executable(client_pudu_test
 target_include_directories(client_pudu_test PRIVATE src)
 add_test(NAME client_pudu_test COMMAND client_pudu_test)
 
+add_executable(client_pudu_monitor_test tests/client_pudu_monitor_test.cpp)
+target_link_libraries(client_pudu_monitor_test PRIVATE aethercore Qt6::Core)
+add_test(NAME client_pudu_monitor_test COMMAND client_pudu_monitor_test)
+
 add_executable(client_reverb_test
     tests/client_reverb_test.cpp
     src/core/ClientReverb.cpp

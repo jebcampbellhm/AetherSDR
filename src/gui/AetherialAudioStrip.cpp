@@ -282,6 +282,13 @@ AetherialAudioStrip::AetherialAudioStrip(AudioEngine* engine, QWidget* parent)
     });
     m_monRecBtn  = pair.at(0);
     m_monPlayBtn = pair.at(1);
+#ifdef Q_OS_IOS
+    // The chrome's tab stylesheet overrides setMinimumHeight at polish time.
+    m_monRecBtn->parentWidget()->setStyleSheet(QStringLiteral(
+        "QPushButton#aetherTxMonitorRecord, QPushButton#aetherTxMonitorPlay { min-height: 44px; }"));
+    m_monRecBtn->setToolTip(tr("Record up to 30 seconds of processed iPad microphone audio for local playback."));
+    m_monRecBtn->setAccessibleDescription(m_monRecBtn->toolTip());
+#endif
     // The short labels fit the row; the spoken names stay whole words
     // (#4896).
     m_monRecBtn->setAccessibleName(tr("Record"));
@@ -535,6 +542,8 @@ void AetherialAudioStrip::setMonitorRecording(bool on)
     if (!m_monRecBtn) return;
     QSignalBlocker block(m_monRecBtn);
     m_monRecBtn->setChecked(on);
+    // Starting a new recording replaces the previous clip immediately.
+    if (on) { setMonitorHasRecording(false); }
 }
 
 void AetherialAudioStrip::setMonitorPlaying(bool on)
@@ -609,6 +618,9 @@ void AetherialAudioStrip::showEvent(QShowEvent* ev)
 
 void AetherialAudioStrip::hideEvent(QHideEvent* ev)
 {
+#ifdef Q_OS_IOS
+    if (m_finalOutput) { m_finalOutput->cancelTestTone(); }
+#endif
     if (m_checkTimer) m_checkTimer->stop();
     auto& s = AppSettings::instance();
     s.setValue("AetherialStripVisible", "False");

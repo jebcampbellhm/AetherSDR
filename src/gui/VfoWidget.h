@@ -5,6 +5,7 @@
 #include <QWheelEvent>
 #include <QMouseEvent>
 #include <QVector>
+#include <QList>
 #include <QStringList>
 #include <QSet>
 #include <QTimer>
@@ -321,6 +322,9 @@ public:
     // to screen readers. (#3754)
     QString accessibleSummary() const;
 
+    // Tablet controls forward to these actions so the current slice retains
+    // its recording, playback and close handlers.
+    QList<QPushButton*> tabletReceiverActions() const;
     // Reparent the flag's satellite widgets (close/lock/record/play buttons +
     // collapsed freq label — deliberately siblings of the flag, parented to
     // the SpectrumWidget so they can render outside the flag's bounds) onto a
@@ -675,6 +679,12 @@ public:
     // operator's presets. Same contract as RxApplet::setRadioFilterWidths.
     void setRadioFilterWidths(const QList<int>& widthsHz);
     void setRadioFilterControl(const RxFilterControl& control);
+    const QVector<QPushButton*>& filterPresetButtons() const { return m_filterBtns; }
+    bool canAdjustReceiveFilter(int low, int high) const
+    {
+        return m_radioFilterWidths.isEmpty() && !m_filterBtns.isEmpty()
+            && low < high && acceptsFilterEdges(low, high);
+    }
 
     // Reflect whether any client-side AetherDSP NR module (NR2 / NR4 / MNR /
     // BNR / DFNR / RN2) is active by accenting the ADSP launcher, so the cue is

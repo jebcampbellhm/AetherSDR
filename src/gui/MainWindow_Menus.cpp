@@ -16,6 +16,7 @@
 #ifdef AETHER_ASR_ENABLED
 #include "CopyAssistController.h"
 #include "CopyAssistPanel.h"
+#include "TabletUi.h"
 #endif
 #include "AetherialAudioStrip.h"
 #include "AppletPanel.h"
@@ -2090,8 +2091,18 @@ void MainWindow::showCopyAssist()
         if (!applet) {
             return;
         }
-        m_copyAssistApplet = applet;
-        m_copyAssistController = new CopyAssistController(m_audio, applet->copyAssistPanel(), this);
+        if (tabletUiEnabled()) {
+            // Keep the transcript alive across tool changes and pan replacement.
+            m_tabletTranscript = new CopyAssistPanel(centralWidget());
+            connect(&m_radioModel, &RadioModel::connectionStateChanged, m_tabletTranscript,
+                    [panel = m_tabletTranscript](bool connected) {
+                if (!connected) { panel->setAsrEnabled(false); }
+            });
+        } else {
+            m_copyAssistApplet = applet;
+        }
+        m_copyAssistController = new CopyAssistController(m_audio,
+            m_tabletTranscript ? m_tabletTranscript.data() : applet->copyAssistPanel(), this);
         m_copyAssistController->setReceiver(m_radioModel, activeSlice());
         trackPersistentDialog(m_copyAssistController->settingsDialog());
         // Seed the current frequency so the first "on start" log marker is correct
@@ -2100,7 +2111,10 @@ void MainWindow::showCopyAssist()
             m_copyAssistController->setCurrentFrequency(s->frequency());
         }
     }
-    if (m_copyAssistApplet) {
+    if (m_tabletTranscript) {
+        if (tabletToolOpen(QStringLiteral("copy"))) { closeTabletTool(); }
+        else { showTabletTool(QStringLiteral("copy"), tr("Copy Assist"), m_tabletTranscript, true); }
+    } else if (m_copyAssistApplet) {
         m_copyAssistApplet->setCopyAssistVisible(!m_copyAssistApplet->isCopyAssistVisible());
     }
     updateKeyerAvailability(); // keep the status-bar ASR indicator in sync

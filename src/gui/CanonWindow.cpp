@@ -251,7 +251,7 @@ void CanonWindow::mousePressEvent(QMouseEvent* event)
     // FramelessMoveHelper picks startSystemMove() or the #4827 manual move:
     // startSystemMove() silently fails on xcb (QTBUG-69716) and on Windows
     // with WA_TranslucentBackground (QTBUG-90628), which this window sets.
-    if (FramelessMoveHelper::start(this, event)) {
+    if (!tabletUiEnabled() && FramelessMoveHelper::start(this, event)) {
         return;
     }
     QDialog::mousePressEvent(event);
@@ -259,7 +259,7 @@ void CanonWindow::mousePressEvent(QMouseEvent* event)
 
 void CanonWindow::mouseMoveEvent(QMouseEvent* event)
 {
-    if (FramelessMoveHelper::move(this, event)) {
+    if (!tabletUiEnabled() && FramelessMoveHelper::move(this, event)) {
         return;
     }
     QDialog::mouseMoveEvent(event);
@@ -267,7 +267,7 @@ void CanonWindow::mouseMoveEvent(QMouseEvent* event)
 
 void CanonWindow::mouseReleaseEvent(QMouseEvent* event)
 {
-    if (FramelessMoveHelper::finish(this, event)) {
+    if (!tabletUiEnabled() && FramelessMoveHelper::finish(this, event)) {
         return;
     }
     QDialog::mouseReleaseEvent(event);

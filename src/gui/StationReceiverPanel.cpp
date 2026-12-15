@@ -319,6 +319,16 @@ void StationReceiverPanel::addPan(PanadapterModel* pan)
         [geometry](double center) { geometry(center, {}); });
     connect(spectrum, &SpectrumWidget::bandwidthChangeRequested, this,
         [geometry](double span) { geometry({}, span); });
+    if (tabletUiEnabled()) {
+        connect(spectrum, &SpectrumWidget::edgePanTuneRequested, this,
+                [this, guardedPan, currentPan, geometry](double center, double mhz) {
+            if (!currentPan()) { return; }
+            const QPointer<SliceModel> slice = selectedSlice();
+            if (!slice || slice->panId() != guardedPan->panId() || slice->isLocked()) { return; }
+            if (!qFuzzyCompare(center, guardedPan->centerMhz())) { geometry(center, {}); }
+            if (slice && currentPan() && slice == selectedSlice()) { slice->setFrequency(mhz); }
+        });
+    }
     connect(spectrum, &SpectrumWidget::frequencyClicked, this, [this, guardedPan, currentPan](double mhz) {
         if (!currentPan()) { return; }
         if (auto* slice = selectedSlice(); slice && guardedPan && slice->panId() == guardedPan->panId()) { slice->setFrequency(mhz); }

@@ -21,6 +21,7 @@ namespace AetherSDR {
 
 namespace {
 
+#ifndef Q_OS_IOS
 // Standard 44-byte RIFF/WAVE header for int16 stereo 24 kHz PCM.
 QByteArray makeWavHeader(quint32 payloadBytes)
 {
@@ -53,6 +54,7 @@ QByteArray makeWavHeader(quint32 payloadBytes)
     u32(payloadBytes);
     return h;
 }
+#endif
 
 } // namespace
 
@@ -184,16 +186,16 @@ bool ClientPuduMonitor::preparePlaybackPcm(int sinkRateHz)
 
 void ClientPuduMonitor::startPlayback()
 {
+    // A stale PLAY tap must not release the receiver mute owned by REC.
+    if (isRecording() || m_playing) { return; }
+
     // Emit on every failure path so the RX mute installed at record-start
-    // (or a prior manual-playback attempt) is always lifted.  The m_playing
-    // guard below is the one exception — if we are already playing the mute
-    // is legitimately held and must not be dropped.
+    // (or a prior manual-playback attempt) is always lifted.
     auto bail = [this]() {
         emit muteRxRequested(false);
         emit playbackStopped();
     };
 
-    if (m_playing) return;
     if (m_recordedBytes <= 0) { bail(); return; }
 
     // Output device: the user's Radio Settings > Audio choice (m_outputDevice) only
@@ -387,6 +389,7 @@ void ClientPuduMonitor::feedTxPostDsp(const QByteArray& pcm) noexcept
 
 void ClientPuduMonitor::writeWavFile()
 {
+#ifndef Q_OS_IOS
     // /tmp/pudu_monitor.wav — overwritten on each recording.  Purely
     // for offline inspection; playback uses the in-memory buffer.
     const QString path = QDir::temp().filePath("pudu_monitor.wav");
@@ -397,6 +400,7 @@ void ClientPuduMonitor::writeWavFile()
     f.write(header);
     f.write(m_buffer.constData(), m_recordedBytes);
     f.close();
+#endif
 }
 
 } // namespace AetherSDR

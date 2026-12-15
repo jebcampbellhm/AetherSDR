@@ -92,7 +92,8 @@ AetherRxDialog::Stage fromChainStage(AudioEngine::RxChainStage s)
 } // namespace
 
 AetherRxDialog::AetherRxDialog(AudioEngine* audio, QWidget* parent)
-    : CanonWindow(QStringLiteral("AetherRX"), parent, Kind::Workspace, /*tabletPanel=*/true)
+    : CanonWindow(tabletUiEnabled() ? tr("Aether DSP") : QStringLiteral("AetherRX"),
+                  parent, Kind::Workspace, /*tabletPanel=*/true)
     , m_audio(audio)
 {
     theme::setContainer(this, QStringLiteral("canon/aetherRx"));
@@ -322,6 +323,11 @@ AetherRxDialog::AetherRxDialog(AudioEngine* audio, QWidget* parent)
         tr("Settings"), QStringLiteral("aetherRxSettingsButton"),
         tr("Settings: save, load, import and export receive chain profiles."));
     prepareTabletControls(m_tabs);
+    if (tabletUiEnabled()) {
+        if (auto* gear = m_tabs->findChild<QPushButton*>(QStringLiteral("aetherRxSettingsButton"))) {
+            gear->setFixedWidth(48);
+        }
+    }
 
     // Pin every panel to its RX engine instance. Without this the EQ canvas
     // has no engine to enumerate bands for and collapses to its "(no EQ
@@ -419,6 +425,13 @@ void AetherRxDialog::addStage(Stage stage, const QString& label, QWidget* page)
 
     if (tabletUiEnabled()) {
         prepareTabletControls(page);
+        if (stage == Nr) {
+            for (auto* button : page->findChildren<QPushButton*>()) {
+                if (button->objectName().startsWith(QStringLiteral("dspMethodBtn"))) {
+                    button->setStyleSheet(QStringLiteral("QPushButton { min-height: 46px; }"));
+                }
+            }
+        }
         auto* scroll = new QScrollArea(m_stack);
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);

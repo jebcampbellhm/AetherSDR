@@ -37,6 +37,9 @@
 #include "CwRecordGate.h"
 #include "TxMicChannelNormalizer.h"
 #include "TxCaptureHealthTracker.h"
+#ifdef Q_OS_IOS
+#include "platform/ios/IOSMicrophone.h"
+#endif
 #include "SpectralNR.h"
 #include "OpusTxPacer.h"
 
@@ -135,6 +138,11 @@ public:
 
     // TX (microphone) – capture audio and send VITA-49 packets to radio
     Q_INVOKABLE bool startTxStream(const QHostAddress& radioAddress, quint16 radioPort);
+#ifdef Q_OS_IOS
+    bool setIOSMicrophoneUse(IOSMicUse use, bool on, const QHostAddress& address,
+                             bool primaryRoute);
+    void stopIOSRadioCapture();
+#endif
 
     // Host-modulating backend (HL2): run the TX audio chain even though no Flex
     // stream id will ever be assigned.
@@ -912,6 +920,9 @@ signals:
 
     void pcMicLevelChanged(float peakDbfs, float avgDbfs);  // client-side PC mic metering
     void txInputDeviceMissingChanged(bool missing);
+#ifdef Q_OS_IOS
+    void iosVoiceTestsUnavailable();
+#endif
     void scopeSamplesReady(const QByteArray& monoFloat32Pcm, int sampleRate, bool tx);
     // Emitted on the local TX audio that will feed the radio. For PC mic
     // voice this is after the strip, PC mic gain, and final limiter; for
@@ -1189,6 +1200,9 @@ private:
     // TX
     QUdpSocket    m_txSocket;
     QAudioSource* m_audioSource{nullptr};
+#ifdef Q_OS_IOS
+    IOSMicAccess m_iosMic;
+#endif
     QPointer<QIODevice> m_micDevice;
 #ifdef Q_OS_MACOS
     QTimer*       m_txPollTimer{nullptr};

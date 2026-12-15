@@ -35,6 +35,13 @@
 #include "core/AudioEngine.h"
 #include "core/ClientComp.h"
 #include "core/ClientEq.h"
+#ifdef Q_OS_IOS
+#include "StripFinalOutputPanel.h"
+#include <QAbstractButton>
+#include <QCoreApplication>
+#include <QtCore/QPermissions>
+#include <QPointer>
+#endif
 #include "core/HostVoiceChainPolicy.h"
 #include "core/TxProcessingOwnerView.h"
 #include "core/LogManager.h"
@@ -53,6 +60,117 @@
 #include <algorithm>
 
 namespace AetherSDR {
+
+void MainWindow::toggleDspRecording()
+{
+    if (m_finalMonitor->isRecording()) {
+        m_finalMonitor->stopRecording();
+        return;
+    }
+    if (m_finalMonitor->isPlaying()) { m_finalMonitor->stopPlayback(); }
+#ifdef Q_OS_IOS
+    setIOSMicrophoneUse(IOSMicUse::Monitor, true);
+#else
+    m_finalMonitor->startRecording();
+#endif
+}
+
+#ifdef Q_OS_IOS
+void MainWindow::cancelIOSVoiceTests()
+{
+    // Cancel pending permission replies too. Neither digital path consumes
+    // the local voice-test stream, so its recording limit may never fire.
+    setIOSMicrophoneUse(IOSMicUse::Tone, false);
+    if (m_finalMonitor && m_finalMonitor->isRecording()) {
+        m_finalMonitor->stopRecording(); // recordingStopped releases the input
+    } else {
+        setIOSMicrophoneUse(IOSMicUse::Monitor, false);
+    }
+}
+
+void MainWindow::setIOSMicrophoneUse(IOSMicUse use, bool on)
+{
+    const auto ticket = m_iosMicRequests.change(use);
+    if (!m_audio || m_shuttingDown) { return; }
+    const auto notice = [this](const QString& message) {
+        auto* box = new QMessageBox(QMessageBox::Warning, tr("iPad microphone"),
+                                    message, QMessageBox::Ok, this);
+        box->button(QMessageBox::Ok)->setMinimumSize(88, 48);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->open();
+    };
+    if (!on && use == IOSMicUse::Tone && m_aetherialStrip) {
+        m_aetherialStrip->finalOutputPanel()->setTestToneActive(false);
+    }
+    const auto apply = [this, use, ticket, on, notice](Qt::PermissionStatus status) {
+        if (m_shuttingDown || !m_iosMicRequests.current(use, ticket)) { return; }
+        const auto caps = m_radioModel.backendCapabilities();
+        const bool connected = m_radioModel.isConnected();
+        if (on && use == IOSMicUse::Primary
+            && (!connected || !caps.canTransmit || !m_radioModel.stationTransmitAllowed())) {
+            return;
+        }
+        if (on && status != Qt::PermissionStatus::Granted) {
+            notice(tr("To use the iPad microphone, open Settings → Privacy & Security → "
+                      "Microphone and enable AetherSDR. You can still listen without it."));
+            return;
+        }
+        const bool pcAudio = AppSettings::instance().value("PcAudioEnabled", "True").toString() == "True";
+        const bool route = caps.canTransmit && m_radioModel.stationTransmitAllowed()
+            && txCaptureRetryWanted(connected, caps, pcAudio, m_radioModel.transmitModel().micSelection());
+        const QHostAddress address = m_radioModel.radioAddress();
+        QPointer<MainWindow> window(this);
+        QMetaObject::invokeMethod(m_audio, [audio = m_audio, window, use, ticket, on,
+                                            address, route, notice] {
+            const bool ready = audio->setIOSMicrophoneUse(use, on, address, route);
+            if (!on || !window) { return; }
+            QMetaObject::invokeMethod(window, [window, use, ticket, ready, notice] {
+                if (!window || window->m_shuttingDown
+                    || !window->m_iosMicRequests.current(use, ticket)) { return; }
+                if (!ready) {
+                    notice(tr("The iPad microphone couldn't start. Check the audio input and try again."));
+                    return;
+                }
+                if (use == IOSMicUse::Monitor) {
+                    if (window->m_finalMonitor->isPlaying()) {
+                        window->setIOSMicrophoneUse(use, false);
+                        return;
+                    }
+                    window->m_finalMonitor->startRecording();
+                    // Also bound the recording if the input goes silent before
+                    // the monitor's sample-count limit is reached.
+                    QTimer::singleShot(ClientPuduMonitor::kMaxSeconds * 1000, window, [window, ticket] {
+                        if (window && window->m_iosMicRequests.current(IOSMicUse::Monitor, ticket)
+                            && window->m_finalMonitor->isRecording()) {
+                            window->m_finalMonitor->stopRecording();
+                        }
+                    });
+                } else if (use == IOSMicUse::Tone) {
+                    window->m_aetherialStrip->finalOutputPanel()->setTestToneActive(true);
+                }
+            });
+        });
+    };
+    if (!on) {
+        apply(Qt::PermissionStatus::Denied);
+        return;
+    }
+    if (use != IOSMicUse::Primary && (m_audio->isDaxTxMode() || m_audio->isRadeMode())) {
+        notice(tr("Leave DAX TX or RADE mode before testing voice audio."));
+        return;
+    }
+    auto* app = QCoreApplication::instance();
+    const QMicrophonePermission mic;
+    const auto status = app->checkPermission(mic);
+    if (status == Qt::PermissionStatus::Undetermined) {
+        app->requestPermission(mic, this, [apply](const QPermission& result) {
+            apply(result.status());
+        });
+    } else {
+        apply(status);
+    }
+}
+#endif
 
 MainWindow::TxAudioPathBlock MainWindow::txAudioPathBlock() const
 {
@@ -771,6 +889,9 @@ void MainWindow::wireDspApplets()
     // ── PUDU monitor wiring ─────────────────────────────────────
     auto* chainApplet = m_appletPanel->clientChainApplet();
     chainApplet->setMonitorHasRecording(m_finalMonitor->hasRecording());
+#ifdef Q_OS_IOS
+    connect(m_audio, &AudioEngine::iosVoiceTestsUnavailable, this, &MainWindow::cancelIOSVoiceTests);
+#endif
 
     // Easter-egg nub on the chain applet → toggle the Aetherial Audio
     // Channel Strip.  Stubbed in step 1 of the strip plan (#2301);
@@ -781,16 +902,7 @@ void MainWindow::wireDspApplets()
     // User-click → start/stop based on current monitor state.  The
     // monitor's own signals drive the button visuals back.
     connect(chainApplet, &ClientChainApplet::monitorRecordClicked,
-            this, [this]() {
-        if (m_finalMonitor->isRecording()) {
-            m_finalMonitor->stopRecording();
-        } else {
-            // Don't record while playing — button shouldn't be
-            // enabled in that state, but guard anyway.
-            if (m_finalMonitor->isPlaying()) m_finalMonitor->stopPlayback();
-            m_finalMonitor->startRecording();
-        }
-    });
+            this, &MainWindow::toggleDspRecording);
     connect(chainApplet, &ClientChainApplet::monitorPlayClicked,
             this, [this]() {
         if (m_finalMonitor->isPlaying()) {
@@ -813,14 +925,17 @@ void MainWindow::wireDspApplets()
     });
     connect(m_finalMonitor, &ClientPuduMonitor::recordingStopped,
             this, [this](int /*durationMs*/) {
+#ifdef Q_OS_IOS
+        setIOSMicrophoneUse(IOSMicUse::Monitor, false);
+#endif
         if (m_appletPanel && m_appletPanel->clientChainApplet()) {
             auto* a = m_appletPanel->clientChainApplet();
             a->setMonitorRecording(false);
-            a->setMonitorHasRecording(true);
+            a->setMonitorHasRecording(m_finalMonitor->hasRecording());
         }
         if (m_aetherialStrip) {
             m_aetherialStrip->setMonitorRecording(false);
-            m_aetherialStrip->setMonitorHasRecording(true);
+            m_aetherialStrip->setMonitorHasRecording(m_finalMonitor->hasRecording());
         }
         // Auto-start playback — the mute stays installed across the
         // transition because the monitor only emits muteRxRequested

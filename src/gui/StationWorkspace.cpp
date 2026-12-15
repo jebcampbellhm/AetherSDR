@@ -49,33 +49,29 @@ StationWorkspace::StationWorkspace(RadioModel* primary, QWidget* parent)
     m_hint->setWordWrap(true);
     if (tabletUiEnabled()) {
         header->setStretch(header->indexOf(m_monitor), 1);
-        auto* done = new QPushButton(tr("Done"), bodyWidget());
-        done->setAccessibleName(tr("Close additional receivers"));
-        connect(done, &QPushButton::clicked, this, &CanonSurface::closeRequested);
-        header->addWidget(done);
         layout->addWidget(headerWidget);
         layout->addWidget(m_hint);
     } else {
         header->addWidget(m_hint, 1);
         layout->addWidget(headerWidget);
     }
-    auto* receiveStatus = new QLabel(tr("Station receive audio active"), bodyWidget());
-    receiveStatus->setWordWrap(true);
-    layout->addWidget(receiveStatus);
-    connect(&m_station, &RadioStation::receiveInterruptionChanged, receiveStatus, [receiveStatus](bool held) {
-        receiveStatus->setText(held
-            ? tr("Receive audio paused: waiting for confirmed RX from the primary radio.")
-            : tr("Station receive audio active"));
-    });
+    m_monitorStatus = new QLabel(bodyWidget());
+    m_monitorStatus->setObjectName(QStringLiteral("stationMonitorStatus"));
+    m_monitorStatus->setWordWrap(true);
+    m_monitorStatus->setTextFormat(Qt::PlainText);
+    layout->addWidget(m_monitorStatus);
+    connect(&m_station, &RadioStation::receiveInterruptionChanged,
+            this, &StationWorkspace::refreshMonitorStatus);
+    connect(this, &StationWorkspace::receiversChanged, this, &StationWorkspace::refreshMonitorStatus);
     m_station.watchTransmitter(primary);
     m_transmitPrimary = new QCheckBox(tr("Allow transmit on primary radio"), bodyWidget());
     m_transmitPrimary->setObjectName(QStringLiteral("stationTransmitPrimary"));
-    m_transmitPrimary->setAccessibleDescription(tr("Explicitly designate the primary radio for transmit. This does not key it. Permission clears on disconnect."));
     layout->addWidget(m_transmitPrimary);
     if (m_primary) {
         m_primary->setStationTransmitAllowed(false);
         connect(m_primary, &RadioModel::connectionStateChanged, this, [this](bool connected) {
             if (!connected && m_primary) { m_primary->setStationTransmitAllowed(false); }
+            refreshMonitorStatus();
             refreshTransmitPermission();
         });
         connect(m_primary, &RadioModel::capabilitiesChanged, this, [this] { refreshTransmitPermission(); });
@@ -96,6 +92,13 @@ StationWorkspace::StationWorkspace(RadioModel* primary, QWidget* parent)
             "QTabBar::tab { min-height: 48px; min-width: 100px; padding: 0 12px; }"));
         m_receiverTabs->tabBar()->setExpanding(true);
         layout->addWidget(m_receiverTabs, 1);
+        // Keep the empty state compact and give added receivers the spare space.
+        headerWidget->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+        m_hint->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+        m_monitorStatus->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+        styleTabletSurface(m_hint);
+        styleTabletSurface(m_monitorStatus);
+        prepareTabletCombo(m_monitor);
         styleTabletSurface(headerWidget);
         styleTabletSurface(m_transmitPrimary);
         prepareTabletControls(headerWidget);
@@ -109,6 +112,7 @@ StationWorkspace::StationWorkspace(RadioModel* primary, QWidget* parent)
         scroll->setWidget(content);
         layout->addWidget(scroll, 1);
     }
+    refreshMonitorStatus();
     connect(add, &QPushButton::clicked, this, [this] { showConnect(); });
     connect(&m_station, &RadioStation::sessionRemoved, this, [this](int id) {
         emit monitorAvailabilityChanged(id + 1, false);
@@ -129,6 +133,35 @@ StationWorkspace::StationWorkspace(RadioModel* primary, QWidget* parent)
             if (m_station.acceptsAudio(id, revision, frame)) { emit monitorFrameReady(id + 1, frame); }
         });
 }
+QString StationWorkspace::monitorStatus() const
+{
+    const int source = m_monitor->currentData().toInt();
+    if (source < 0) { return tr("Monitoring off"); }
+    if (m_station.receiveInterrupted()) {
+        return tr("Receive audio paused. Waiting for the primary radio to return to receive.");
+    }
+    const auto* session = source > 0 ? m_station.session(source - 1) : nullptr;
+    const bool connected = source == 0 ? m_primary && m_primary->isConnected()
+                                       : session && session->radioModel().isConnected();
+    if (!connected) { return tr("%1 disconnected").arg(m_monitor->currentText()); }
+    if (AppSettings::instance().value("PcAudioEnabled", "True").toString() != "True") {
+        return tabletUiEnabled() ? tr("iPad audio off") : tr("PC Audio off");
+    }
+    return tr("Monitor source · %1").arg(m_monitor->currentText());
+}
+
+void StationWorkspace::refreshMonitorStatus()
+{
+    m_monitorStatus->setText(monitorStatus());
+    if (m_receiverTabs) {
+        m_receiverTabs->setVisible(!m_panels.isEmpty());
+        bodyWidget()->layout()->setAlignment(m_panels.isEmpty() ? Qt::AlignTop : Qt::Alignment{});
+        m_hint->setText(m_panels.isEmpty()
+            ? tr("No additional receivers. Tap Add receiver to listen to another radio.")
+            : tr("Choose the speaker source with Listen to. Additional radios are receive-only."));
+    }
+}
+
 void StationWorkspace::refreshTransmitPermission()
 {
     const bool available = m_primary && m_primary->isConnected()
@@ -140,6 +173,9 @@ void StationWorkspace::refreshTransmitPermission()
     m_transmitPrimary->setToolTip(available
         ? tr("Only the primary radio may transmit. Selecting a receiver for listening does not change this designation.")
         : tr("Connect a transmit-capable primary radio before enabling transmit. Additional radios remain receive-only."));
+    m_transmitPrimary->setAccessibleDescription(available
+        ? tr("Explicitly designate the primary radio for transmit. This does not key it. Permission clears on disconnect.")
+        : m_transmitPrimary->toolTip());
 }
 StationWorkspace::~StationWorkspace()
 {
@@ -153,6 +189,7 @@ void StationWorkspace::selectMonitor(int source)
     if (!m_station.selectAudioSession(source > 0 ? source - 1 : -1)) { return; }
     const QSignalBlocker blocker(m_monitor);
     m_monitor->setCurrentIndex(m_monitor->findData(source));
+    refreshMonitorStatus();
     emit monitorSelectionChanged(source);
 }
 void StationWorkspace::showConnect(int receiverId)

@@ -30,7 +30,7 @@ public:
         void setToolTip(const QString& tooltip) const;
     };
 
-    explicit DspParamPopup(QWidget* parent = nullptr);
+    explicit DspParamPopup(QWidget* parent = nullptr, bool embedded = false);
 
     // Add controls programmatically before showing
     void addRadioGroup(const QString& label, const QStringList& options,

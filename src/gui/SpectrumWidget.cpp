@@ -2031,9 +2031,6 @@ void SpectrumWidget::applyNativeWindowIsolationPolicy()
 SpectrumWidget::SpectrumWidget(QWidget* parent, SettingsPersistence persistence)
     : SPECTRUM_BASE_CLASS(parent), m_settingsPersistence(persistence)
 {
-    if (tabletUiEnabled()) {
-        grabGesture(Qt::PinchGesture);
-    }
     // Container declaration — every token lookup made by this widget or
     // any of its children (without their own declaration) resolves
     // through the "spectrum" scope chain.  Token migration into this
@@ -2075,6 +2072,10 @@ SpectrumWidget::SpectrumWidget(QWidget* parent, SettingsPersistence persistence)
     // this QRhiWidget whenever a 60 Hz data/preview frame is presented.
     setAttribute(Qt::WA_OpaquePaintEvent);
     setAccessibleName(tr("Panadapter spectrum display"));
+    if (tabletUiEnabled()) {
+        setAccessibleDescription(tr("Drag a slice or its grip to tune in 1 kHz steps. "
+                                    "Use the frequency controls for fine tuning."));
+    }
     // Touch pinch-to-zoom on the pan, delivered as QEvent::Gesture and handled
     // in event() alongside the macOS trackpad ZoomNativeGesture. Both funnel
     // through applyAnchoredZoom() so a two-finger pinch on the Maestro panel
@@ -2331,12 +2332,16 @@ SpectrumWidget::SpectrumWidget(QWidget* parent, SettingsPersistence persistence)
     // objectName + accessibleName let the automation bridge target these by a
     // stable handle instead of the visible label \u2014 notably zoom-out, whose glyph
     // is a U+2212 minus sign that is awkward to send as button text. (#3646)
+    const int zoomSize = tabletUiEnabled() ? 44 : 22;
+    const QString zoomStyle = tabletUiEnabled()
+        ? kZoomBtnStyle + QStringLiteral("QPushButton { font-size: 16px; border-radius: 7px; }")
+        : kZoomBtnStyle;
     auto makeBtn = [&](const QString& text, const QString& objName, const QString& a11y) {
         auto* btn = new QPushButton(text, this);
         btn->setObjectName(objName);
         btn->setAccessibleName(a11y);
-        btn->setFixedSize(22, 22);
-        AetherSDR::ThemeManager::instance().applyStyleSheet(btn, kZoomBtnStyle);
+        btn->setFixedSize(zoomSize, zoomSize);
+        AetherSDR::ThemeManager::instance().applyStyleSheet(btn, zoomStyle);
         btn->setCursor(Qt::PointingHandCursor);
         return btn;
     };
@@ -2346,8 +2351,8 @@ SpectrumWidget::SpectrumWidget(QWidget* parent, SettingsPersistence persistence)
     m_kiwiSdrDisplaySourceBtn->setAccessibleDescription(
         tr("Switches the displayed spectrum and waterfall between Flex and KiwiSDR. Audio and meters are unchanged."));
     m_kiwiSdrDisplaySourceBtn->setCheckable(true);
-    m_kiwiSdrDisplaySourceBtn->setFixedSize(46, 22);
-    AetherSDR::ThemeManager::instance().applyStyleSheet(m_kiwiSdrDisplaySourceBtn, kZoomBtnStyle);
+    m_kiwiSdrDisplaySourceBtn->setFixedSize(zoomSize * 2 + 2, zoomSize);
+    AetherSDR::ThemeManager::instance().applyStyleSheet(m_kiwiSdrDisplaySourceBtn, zoomStyle);
     m_kiwiSdrDisplaySourceBtn->setCursor(Qt::PointingHandCursor);
     m_kiwiSdrDisplaySourceBtn->setToolTip(
         tr("Show Flex or KiwiSDR spectrum/waterfall. Audio and meters are unchanged."));
@@ -10145,9 +10150,97 @@ void SpectrumWidget::setSpectrumCursor(Qt::CursorShape shape)
     setCursor(shape);
 }
 
+QRect SpectrumWidget::tabletSliceGrip(const SliceOverlay& slice) const
+{
+    // A passband narrower than a fingertip needs a visible grab point. Keep
+    // it below the frequency ruler and clear of the VFO flag and time scale.
+    constexpr int gripWidth = 68;
+    constexpr int gripHeight = 52;
+    const int canvas = width() - waterfallStripWidth();
+    const int x = mhzToX(slice.freqMhz);
+    if (!slice.isActive || x < 0 || x > canvas || canvas < gripWidth
+        || waterfallPixelHeight() < gripHeight + 8) {
+        return {};
+    }
+    const int low = mhzToX(slice.freqMhz + slice.filterLowHz / 1.0e6);
+    const int high = mhzToX(slice.freqMhz + slice.filterHighHz / 1.0e6);
+    const int visibleWidth = std::abs(qBound(0, high, canvas) - qBound(0, low, canvas));
+    if (visibleWidth >= 56) { return {}; }
+    const int left = qBound(0, x - gripWidth / 2, canvas - gripWidth);
+    const QRect grip(left, height() - waterfallPixelHeight() + 6, gripWidth, gripHeight);
+    if (m_viewLockBtn && grip.left() <= m_viewLockBtn->geometry().right()
+        && grip.bottom() >= m_viewLockBtn->y()) {
+        return {};
+    }
+    return grip;
+}
+
+const SpectrumWidget::SliceOverlay* SpectrumWidget::tabletSliceAt(const QPoint& pos) const
+{
+    const int x = pos.x();
+    const bool waterfall = pos.y() >= height() - waterfallPixelHeight();
+    const int canvas = waterfall ? width() - waterfallStripWidth() : contentWidth();
+    if (!rect().contains(pos) || x >= canvas || (!waterfall && pos.y() >= spectrumPixelHeight())) {
+        return nullptr;
+    }
+    const SliceOverlay* active = activeOverlay();
+    if (waterfall && active && tabletSliceGrip(*active).contains(pos)) { return active; }
+
+    // Prefer an actual passband to a neighbouring slice's extra touch margin.
+    // Where the bands overlap, follow the nearer carrier, then the active one.
+    const SliceOverlay* best = nullptr;
+    int bestGap = INT_MAX;
+    int bestDistance = INT_MAX;
+    for (const auto& slice : m_sliceOverlays) {
+        if (overlaysAreAttachedDiversityPair(active, slice)) { continue; }
+        const int carrier = mhzToX(slice.freqMhz);
+        if (carrier < 0 || carrier > contentWidth()) { continue; }
+        const int low = mhzToX(slice.freqMhz + slice.filterLowHz / 1.0e6);
+        const int high = mhzToX(slice.freqMhz + slice.filterHighHz / 1.0e6);
+        const int distance = std::abs(x - carrier);
+        const int onBand = std::clamp(x, std::min(low, high), std::max(low, high));
+        const int gap = std::min(distance, std::abs(x - onBand));
+        if (gap > 24) { continue; }
+        if (gap < bestGap || (gap == bestGap && (distance < bestDistance
+                || (distance == bestDistance && slice.isActive)))) {
+            best = &slice;
+            bestGap = gap;
+            bestDistance = distance;
+        }
+    }
+    return best;
+}
+
+void SpectrumWidget::beginVfoDrag(int x, double frequencyMhz)
+{
+    m_draggingVfo = true;
+    m_waitingForTabletDrag = tabletUiEnabled();
+    m_vfoDragPanEchoHoldUntilMs = 0;
+    m_vfoDragLastX = x;
+    m_vfoDragOffsetHz = static_cast<int>(std::round((xToMhz(x) - frequencyMhz) * 1.0e6));
+    setSpectrumCursor(Qt::ClosedHandCursor);
+    emit sliceDragActiveChanged(true);
+}
+
+bool SpectrumWidget::beginTabletSliceDrag(const QPoint& pos)
+{
+    const auto* slice = tabletSliceAt(pos);
+    if (!slice) { return false; }
+    // Activating another slice can synchronously replace the overlays.
+    const double frequency = slice->freqMhz;
+    if (!slice->isActive) { emit sliceClicked(slice->sliceId); }
+    beginVfoDrag(pos.x(), frequency);
+    return true;
+}
+
 bool SpectrumWidget::sliceCursorShapeAt(const QPoint& localPos,
                                         Qt::CursorShape& shape) const
 {
+    if (tabletUiEnabled()) {
+        if (!tabletSliceAt(localPos)) { return false; }
+        shape = Qt::OpenHandCursor;
+        return true;
+    }
     const int chromeH = freqScaleH() + DIVIDER_H;
     const int contentH = height() - chromeH;
     const int specH = static_cast<int>(contentH * m_spectrumFrac);
@@ -10401,7 +10494,8 @@ void SpectrumWidget::mousePressEvent(QMouseEvent* ev)
         return;
     }
 
-    // Left-click in waterfall area -> start pan drag (tune on double-click only)
+    // The time strip owns vertical gestures. On iPad the slice continues
+    // through the waterfall, leaving the surrounding background for panning.
     const int wfY = scaleY + freqScaleH();
     if (y >= wfY) {
         const QRect wfRect(0, wfY, width(), height() - wfY);
@@ -10437,6 +10531,10 @@ void SpectrumWidget::mousePressEvent(QMouseEvent* ev)
                 return;
             }
 
+            if (tabletUiEnabled() && beginTabletSliceDrag(pos)) {
+                ev->accept();
+                return;
+            }
             beginPanDrag(*ev);
             setSpectrumCursor(Qt::ClosedHandCursor);
             ev->accept();
@@ -11043,6 +11141,17 @@ void SpectrumWidget::mousePressEvent(QMouseEvent* ev)
         }
     }
 
+    // Filter editing on the tablet is explicit. Never let a narrow slice
+    // fall through to either desktop edge-resize path.
+    if (tabletUiEnabled() && y < specH) {
+        if (ev->button() == Qt::LeftButton && !beginTabletSliceDrag(ev->position().toPoint())) {
+            beginPanDrag(*ev);
+            setSpectrumCursor(Qt::ClosedHandCursor);
+        }
+        ev->accept();
+        return;
+    }
+
     // Check for click on an inactive slice overlay — switch active so the next
     // interaction targets the clicked slice's passband/marker.
     if (y < specH) {
@@ -11086,14 +11195,9 @@ void SpectrumWidget::mousePressEvent(QMouseEvent* ev)
             // Filter passband body anywhere in the FFT area: activate and
             // immediately enter VFO drag so the first click-drag retunes.
             if (mx >= left && mx <= right) {
+                const double frequency = so.freqMhz;
                 emit sliceClicked(so.sliceId);
-                m_draggingVfo = true;
-                m_vfoDragPanEchoHoldUntilMs = 0;
-                emit sliceDragActiveChanged(true);
-                m_vfoDragLastX = mx;
-                m_vfoDragOffsetHz = static_cast<int>(
-                    std::round((xToMhz(mx) - so.freqMhz) * 1.0e6));
-                setSpectrumCursor(Qt::ClosedHandCursor);
+                beginVfoDrag(mx, frequency);
                 ev->accept();
                 return;
             }
@@ -11125,12 +11229,7 @@ void SpectrumWidget::mousePressEvent(QMouseEvent* ev)
 
         // Click inside the filter passband → start VFO drag (#404)
         if (filterPassbandBodyHitAtPixel(mx, loX, hiX, kFilterEdgeGrabPx)) {
-            m_draggingVfo = true;
-            m_vfoDragPanEchoHoldUntilMs = 0;
-            emit sliceDragActiveChanged(true);
-            m_vfoDragLastX = mx;
-            m_vfoDragOffsetHz = static_cast<int>(std::round((xToMhz(mx) - ao->freqMhz) * 1.0e6));
-            setSpectrumCursor(Qt::ClosedHandCursor);
+            beginVfoDrag(mx, ao->freqMhz);
             ev->accept();
             return;
         }
@@ -11741,6 +11840,13 @@ void SpectrumWidget::mouseMoveEvent(QMouseEvent* ev)
 
     if (m_draggingVfo) {
         const int mx = static_cast<int>(ev->position().x());
+        if (m_waitingForTabletDrag) {
+            if (std::abs(mx - m_clickPressPos.x()) < 4) {
+                ev->accept();
+                return;
+            }
+            m_waitingForTabletDrag = false;
+        }
         m_vfoDragLastX = mx;
         // In the edge zone the velocity timer owns panning (keeps the slice
         // pinned under the cursor); only tune directly when in-window so a
@@ -11794,6 +11900,8 @@ void SpectrumWidget::mouseMoveEvent(QMouseEvent* ev)
         const QPoint pos = ev->position().toPoint();
         if (timeScaleRect.contains(pos)) {
             setSpectrumCursor(Qt::SizeVerCursor);
+        } else if (tabletUiEnabled() && tabletSliceAt(pos)) {
+            setSpectrumCursor(Qt::OpenHandCursor);
         } else {
             setSpectrumCursor(Qt::CrossCursor);
         }
@@ -12100,6 +12208,7 @@ void SpectrumWidget::mouseReleaseEvent(QMouseEvent* ev)
     }
     if (m_draggingVfo) {
         m_draggingVfo = false;
+        m_waitingForTabletDrag = false;
         m_vfoDragPanEchoHoldUntilMs = QDateTime::currentMSecsSinceEpoch() + 350;
         emit sliceDragActiveChanged(false);
         if (m_vfoDragEdgePanTimer)
@@ -12420,6 +12529,16 @@ bool SpectrumWidget::event(QEvent* ev)
         auto* gestureEvent = static_cast<QGestureEvent*>(ev);
         if (auto* pinch = static_cast<QPinchGesture*>(
                 gestureEvent->gesture(Qt::PinchGesture))) {
+            if (tabletUiEnabled() && m_draggingVfo && pinch->state() == Qt::GestureStarted) {
+                m_draggingVfo = false;
+                m_waitingForTabletDrag = false;
+                m_vfoDragEdgePanTimer->stop();
+                m_vfoDragEdgeHoldTicks = 0;
+                m_spotClickConsumed = true;
+                setSpectrumCursor(Qt::CrossCursor);
+                publishPerfDragState();
+                emit sliceDragCancelled();
+            }
             // Qt can keep sending mouse moves for the first finger after
             // the second finger lands. End that drag before the first zoom
             // so neither its next move nor its release can pan or tune.
@@ -12862,6 +12981,23 @@ void SpectrumWidget::resizeEvent(QResizeEvent* ev)
 
 void SpectrumWidget::positionZoomButtons()
 {
+    if (tabletUiEnabled()) {
+        // One low row keeps the space between the slice and ruler clear.
+        int x = 6;
+        const int y = height() - m_zoomOutBtn->height() - 6;
+        for (auto* button : {m_zoomSegBtn, m_zoomBandBtn, m_zoomOutBtn, m_zoomInBtn, m_viewLockBtn}) {
+            button->move(x, y);
+            x += button->width() + 6;
+        }
+        if (m_kiwiSdrDisplaySourceBtn) {
+            if (x + m_kiwiSdrDisplaySourceBtn->width() <= width() - waterfallStripWidth()) {
+                m_kiwiSdrDisplaySourceBtn->move(x, y);
+            } else {
+                m_kiwiSdrDisplaySourceBtn->move(6, y - m_kiwiSdrDisplaySourceBtn->height() - 6);
+            }
+        }
+        return;
+    }
     constexpr int pad = 4;
     constexpr int sz = 22;
     const int botY = height() - pad;
@@ -18671,6 +18807,41 @@ void SpectrumWidget::drawSliceMarkers(QPainter& p, const QRect& specRect, const 
             p.setPen(QPen(QColor(0, 0, 0, 160), 1));   // dark outline for contrast
             p.setBrush(ballCol);
             p.drawEllipse(QPoint(ballCx, floorY), ballR, ballR);
+        }
+
+        if (tabletUiEnabled() && !wfRect.isEmpty()) {
+            // A short bracket marks where the passband can be dragged without
+            // tinting the waterfall history or covering the frequency labels.
+            p.save();
+            p.setClipRect(wfRect.adjusted(0, 0, -waterfallStripWidth(), 0), Qt::IntersectClip);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            const int top = wfRect.top();
+            const QRect target = tabletSliceGrip(so);
+            if (target.isEmpty()) {
+                p.setPen(QPen(bandCol, 2));
+                p.drawLine(fX1, top + 3, fX2, top + 3);
+                p.drawLine(fX1, top + 3, fX1, top + 10);
+                p.drawLine(fX2, top + 3, fX2, top + 10);
+                p.setPen(QPen(col, 3));
+                p.drawLine(vfoX, top, vfoX, top + 15);
+            } else {
+                const QRectF pill = QRectF(target).adjusted(5, 9, -5, -9);
+                const QPointF center = pill.center();
+                p.setPen(QPen(col, 2));
+                p.drawLine(QPointF(vfoX, top), QPointF(center.x(), pill.top()));
+                p.setBrush(ThemeManager::instance().color(this, "color.canon.raised"));
+                p.drawRoundedRect(pill, 13, 13);
+                p.translate(center);
+                p.setPen(QPen(col, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                for (int side : {-1, 1}) {
+                    p.drawLine(side * 15, -5, side * 20, 0);
+                    p.drawLine(side * 20, 0, side * 15, 5);
+                }
+                p.setPen(QPen(ThemeManager::instance().color(this, "color.canon.ink"), 2,
+                              Qt::SolidLine, Qt::RoundCap));
+                for (int x : {-5, 0, 5}) { p.drawLine(x, -6, x, 6); }
+            }
+            p.restore();
         }
 
         // Slice letter badge and TX badge are now rendered by each

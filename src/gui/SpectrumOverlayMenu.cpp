@@ -1,3 +1,4 @@
+#include "TabletUi.h"
 #include "SpectrumOverlayMenu.h"
 #include "FrontEndOverloadIndicator.h"
 #include "core/TxKeyingMarker.h"
@@ -1774,7 +1775,8 @@ void SpectrumOverlayMenu::updateLayout()
         // operator collapsed and reopened the menu, offering WFM on a stream
         // nothing feeds.
         const bool available =
-            (idx == kBtnAddTnf) ? m_notchesSupported
+            (idx == kBtnBand) ? !tabletUiEnabled() // Dedicated touch pane in the iPad dock.
+            : (idx == kBtnAddTnf) ? m_notchesSupported
             : (idx == kBtnDax)  ? m_daxStreamsAvailable
                                 : true;
         btn->setVisible(m_expanded && available);
@@ -2930,6 +2932,9 @@ void SpectrumOverlayMenu::setDssRowSpanSupported(bool supported)
               "draws\nthe narrowing trapezoid. The GPU mesh path this control "
               "drives\nneeds float (RGBA16F) textures, which this system's "
               "graphics\ndriver does not report."));
+    m_dssRowSpanSlider->setAccessibleDescription(supported
+        ? tr("Adjust how far the nearest spectrum traces extend beyond the edges.")
+        : tr("Surface width adjustment requires GPU rendering with floating-point texture support."));
 }
 
 void SpectrumOverlayMenu::setKiwiWaterfallControlMode(bool kiwiMode)
@@ -3369,6 +3374,9 @@ void SpectrumOverlayMenu::setWnbAvailability(bool hasRadioDsp, bool supported)
     m_wnbSlider->setToolTip(supported
         ? tr("Adjusts WNB threshold. Higher values blank more aggressively.") : reason);
     m_wnbRow->setToolTip(supported ? QString() : reason);
+    m_wnbRow->setAccessibleDescription(m_wnbRow->toolTip());
+    m_wnbBtn->setAccessibleDescription(m_wnbBtn->toolTip());
+    m_wnbSlider->setAccessibleDescription(m_wnbSlider->toolTip());
 }
 
 void SpectrumOverlayMenu::setNotchesSupported(bool supported)
@@ -3499,6 +3507,7 @@ void SpectrumOverlayMenu::refreshFrontEndButtons()
         btn->setChecked(step > 0);
         btn->setToolTip(!available ? unavailable : QStringLiteral("Receive %1 — %2.\nClick to step through: %3")
                             .arg(what, position, labels.join(" / ")));
+        btn->setAccessibleDescription(btn->toolTip());
     };
 
     apply(m_preampRow, m_preampBtn, m_preampLabels, m_preampStep,
@@ -3646,6 +3655,7 @@ void SpectrumOverlayMenu::updateLoopButtonVisibility()
         m_loopABtn->setToolTip(canSelectLoop
             ? QStringLiteral("Toggle the LoopA receive loop/preselector path for this panadapter.")
             : QStringLiteral("LoopA requires RX ANT set to ANT1 or ANT2."));
+        m_loopABtn->setAccessibleDescription(m_loopABtn->toolTip());
     }
     if (m_loopBBtn) {
         if (!showLoopB) {
@@ -3657,6 +3667,7 @@ void SpectrumOverlayMenu::updateLoopButtonVisibility()
         m_loopBBtn->setToolTip(canSelectLoop
             ? QStringLiteral("Toggle the LoopB receive loop/preselector path for this panadapter.")
             : QStringLiteral("LoopB requires RX ANT set to ANT1 or ANT2."));
+        m_loopBBtn->setAccessibleDescription(m_loopBBtn->toolTip());
     }
     if (m_loopRow)
         m_loopRow->setVisible(showLoopA || showLoopB);
@@ -3987,6 +3998,7 @@ void SpectrumOverlayMenu::applyTuningRangeToBandButtons()
             : tr("Outside this radio's tuning range (%1–%2 MHz)")
                   .arg(m_tuningMinMhz, 0, 'f', 3)
                   .arg(m_tuningMaxMhz, 0, 'f', 3));
+        btn->setAccessibleDescription(btn->toolTip());
         ++it;
     }
 }

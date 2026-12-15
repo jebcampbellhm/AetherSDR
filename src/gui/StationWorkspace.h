@@ -25,6 +25,8 @@ public:
     RadioModel* receiverModel(const QString& tabId) const;
     bool activateReceiver(const QString& tabId);
     QMenu* createRadioMenu(const QString& tabId, QWidget* parent);
+    QString monitorStatus() const;
+    void refreshMonitorStatus();
     void requestAddReceiver() { showConnect(); }
 signals:
     void receiversChanged();
@@ -41,6 +43,7 @@ private:
     void connectReceiver(int id, const RadioInfo& info, const QVariantMap& options);
     void selectMonitor(int source);
     void refreshTransmitPermission();
+    QLabel* m_monitorStatus = nullptr;
     QPointer<RadioModel> m_primary;
     QCheckBox* m_transmitPrimary;
     RadioStation m_station;

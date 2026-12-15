@@ -438,7 +438,13 @@ StripFinalOutputPanel::StripFinalOutputPanel(AudioEngine* engine, QWidget* paren
 
         m_toneBtn = new QPushButton("TONE", this);
         m_toneBtn->setCheckable(true);
+#ifdef Q_OS_IOS
+        m_toneBtn->setFixedSize(56, 44);
+        m_toneBtn->setAccessibleName(tr("DSP test tone"));
+        m_toneBtn->setAccessibleDescription(tr("Runs the tone through the live iPad microphone processing chain."));
+#else
         m_toneBtn->setFixedSize(56, 18);
+#endif
         AetherSDR::ThemeManager::instance().applyStyleSheet(m_toneBtn, redCheckStyle);
         m_toneBtn->setToolTip(tr("1 kHz test tone injected at the head of "
                                  "the chain.  Right-click for the freq/"
@@ -780,12 +786,28 @@ void StripFinalOutputPanel::applyDcBlock(bool on)
     }
 }
 
+#ifdef Q_OS_IOS
+void StripFinalOutputPanel::setTestToneActive(bool on)
+{
+    m_audio->clientTxTestTone()->setEnabled(on);
+    const QSignalBlocker blocker(m_toneBtn);
+    m_toneBtn->setChecked(on);
+}
+#endif
+
 void StripFinalOutputPanel::applyTestToneEnabled(bool on)
 {
     if (!m_audio) return;
+#ifdef Q_OS_IOS
+    // The tone replaces samples in the live capture callback. Wait for
+    // the input to open before showing it as running.
+    if (on) { setTestToneActive(false); }
+    emit testToneRequested(on);
+#else
     if (auto* tone = m_audio->clientTxTestTone()) {
         tone->setEnabled(on);
     }
+#endif
 }
 
 void StripFinalOutputPanel::applyTestToneFreq(float hz)
