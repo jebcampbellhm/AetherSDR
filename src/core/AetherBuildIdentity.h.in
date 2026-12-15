@@ -3,7 +3,7 @@
 // without re-running cmake (#5804).
 #pragma once
 
-// `git describe --tags --always --dirty`, e.g. "v26.9.3-68-g7e841682", a bare
+// Application release description, e.g. "v26.9.3-68-g7e841682", a bare
 // tag when HEAD is exactly on one, or "unknown" outside a git checkout.
 #define AETHER_BUILD_DESCRIBE           "@AETHER_BUILD_DESCRIBE@"
 #define AETHER_BUILD_SHA                "@AETHER_BUILD_SHA@"

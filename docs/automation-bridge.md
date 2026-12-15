@@ -509,13 +509,13 @@ Connectivity / handshake, and which build is answering.
 ```
 
 `version` is the release string, and a branch with unmerged changes reports the
-same one as `main`. `build` tells them apart (#5804). It is `git describe --tags
---always --dirty`, captured when the binary is **built**, not when CMake was
-configured, so it cannot name an older commit after an incremental rebuild.
+same one as `main`. `build` tells them apart (#5804). Each build captures
+`git describe --tags --match 'v[0-9]*' --always --dirty` so tool and compiler
+tags cannot replace the application release in the diagnostic report.
 `dirty` is `git describe`'s own notion: tracked files differed from `HEAD` at
 build time. Outside a git checkout (a source tarball) the strings are
-`"unknown"` and `commitsSinceTag` is `-1`; when no tag is reachable (a shallow
-clone), `describe` and `sha` carry the bare hash, `baseline` is `"unknown"` and
+`"unknown"` and `commitsSinceTag` is `-1`. When no release tag is reachable,
+`describe` and `sha` carry the bare hash, `baseline` is `"unknown"` and
 `commitsSinceTag` is likewise `-1`.
 
 ### `verbs`

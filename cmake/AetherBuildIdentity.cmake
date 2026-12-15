@@ -18,8 +18,9 @@ set(AETHER_BUILD_COMMITS_SINCE_TAG -1)
 set(AETHER_BUILD_DIRTY             false)
 
 if(Git_FOUND)
+    # The repository also tags compilers and helper tools.
     execute_process(
-        COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
+        COMMAND ${GIT_EXECUTABLE} describe --tags --match "v[0-9]*" --always --dirty
         WORKING_DIRECTORY ${AETHER_SRC_DIR}
         OUTPUT_VARIABLE _d OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET RESULT_VARIABLE _rv)

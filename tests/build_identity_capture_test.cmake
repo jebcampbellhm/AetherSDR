@@ -149,6 +149,8 @@ expect("on tag" AETHER_BUILD_DIRTY "false")
 # ---- 4. New commits, NO re-configure: the header must follow HEAD ----------
 file(WRITE "${_repo}/file.txt" "two\n")
 git_in(commit -q -am two)
+# A tool release closer to HEAD must not replace the application's version.
+git_in(tag gcc-16.2.0)
 file(WRITE "${_repo}/file.txt" "three\n")
 git_in(commit -q -am three)
 head_sha(_sha3)

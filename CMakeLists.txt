@@ -2605,7 +2605,7 @@ endif()
 # only rewrites it when the content changes, so an unchanged HEAD recompiles
 # nothing.
 #
-# `git describe --tags --always --dirty` carries the release baseline AND the
+# The release-tagged git description carries the application baseline and the
 # hash in one token ("v26.9.3-68-g7e841682"). The automation bridge's `ping`
 # reports it, so a harness can tell which build it is talking to.
 set(AETHER_BUILD_ID_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/build-identity")
