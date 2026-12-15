@@ -7,7 +7,7 @@ if(POLICY CMP0156)
     cmake_policy(SET CMP0156 NEW)
 endif()
 
-project(AetherSDR VERSION 26.12.2 LANGUAGES C CXX)
+project(AetherSDR VERSION 26.12.3 LANGUAGES C CXX)
 
 if(IOS)
     include(cmake/AetherIOS.cmake)
@@ -910,9 +910,9 @@ set(CORE_SOURCES
     src/core/backends/OfflineHealthSource.cpp # family-neutral registry: health that survives disconnection
     src/core/backends/hl2/MetisProtocol.cpp  # aetherd HL2 Phase 1a (HPSDR Protocol 1)
     src/core/backends/hl2/MetisClient.cpp    # aetherd HL2 Phase 1a (UDP wire + RX ingest)
-    src/core/backends/hl2/Hl2ControlRequest.cpp # RQST/ACK: one outstanding, echo-matched (§13 item 13)
+    src/core/backends/hl2/Hl2ControlRequest.cpp # RQST/ACK: one outstanding, echo-matched
     src/core/backends/hl2/Hl2EmergencyStop.cpp # release the radio from a signal handler
-    src/core/backends/hl2/Hl2Receivers.cpp   # per-receiver index-space map (docs/HERMES.md §12.5)
+    src/core/backends/hl2/Hl2Receivers.cpp   # per-receiver index-space map
     src/core/backends/hl2/Hl2Spectrum.cpp    # aetherd HL2 Phase 1a (FFT panadapter, FFTW)
     src/core/backends/hl2/Hl2RxDsp.cpp       # aetherd HL2 Phase 1a (IQ -> WdspChannel demod + spectrum)
     src/core/backends/hl2/Hl2TxDsp.cpp       # SSB transmit chain (TX audio -> baseband IQ)
@@ -1241,6 +1241,7 @@ set(CORE_SOURCES
     src/core/NetRecurrence.cpp
     src/core/NetSchedulePlanner.cpp
     src/core/NetScheduleStore.cpp
+    src/core/NetScheduleService.cpp
     src/core/NetScheduler.cpp
     src/core/WfmDemodulator.cpp
     src/core/WfmDsp.cpp
@@ -1314,6 +1315,7 @@ set(MODEL_SOURCES
     src/models/RadioModel_SessionControls.cpp
     src/models/RadioModel_Administration.cpp
     src/models/RadioModel_Utilities.cpp
+    src/models/MemoryAutomation.cpp
     src/models/RadioModel_StoredControls.cpp
     src/models/RadioModel_RadioObservations.cpp
     src/models/RadioModel_TransferControls.cpp
@@ -1448,6 +1450,7 @@ set(GUI_SOURCES
     src/gui/SliceColorManager.cpp
     src/gui/SliceLabel.cpp
     src/gui/VfoWidget.cpp
+    src/gui/DspAdvancedControls.cpp
     src/gui/TuningIndicatorBar.cpp # CW tuning indicator bar in the VFO flag (#1494)
     src/gui/VfoDisplayDefaults.cpp
     src/gui/SplitAudioProfile.cpp
@@ -2471,8 +2474,8 @@ if (ENABLE_ASR)
     endif()
 
     # One name for "the whisper we link", resolved once above, so aetherasr and the
-    # three whisper-linked tests below can't drift apart on the system/vendored
-    # split. (asr_whisper_smoke_test, asr_whisper_backend_test, asr_gpu_probe_test.)
+    # whisper-linked tests can't drift apart on the system/vendored split
+    # (asr_whisper_backend_test, asr_gpu_probe_test).
     if (USE_SYSTEM_LIBWHISPER)
         set(_asr_whisper_link PkgConfig::whisper ${_asr_ggml_target})
     else()

@@ -154,9 +154,21 @@ field. Endpoint-bound passwords are read asynchronously from QtKeychain and
 saved only after an accepted connection. Recent-address route documents hold
 family and port only. The existing external RX source is unchanged.
 
-This first standalone contract admits one demodulated receiver and one pan,
-with no TX, IQ, admin, public-directory, or daemon discovery claim. Wider
-rows used for narrow-zoom recovery are mapped by RF frequency into the
+### Standalone receiver capabilities
+
+`Web888Backend` declares family `web888`, four receive slices across two
+physical panadapters, and no transmit or microphone path. AM, SAM, USB, LSB,
+CW and FM use the shared protocol client. Shared IQ listeners support USB/LSB
+with local filters and AGC. Receiver metadata constrains tuning coverage.
+Pan center and span controls move the receiver's waterfall window without
+retuning audio. Spectrum levels are receiver-reported absolute bins with no
+claim of factory calibration. The backend applies monitor gain, mute and pan
+once, as declared by `ReceiveAudioControl::speakerPan`. The 24 kHz slice PCM
+export precedes the monitor controls. Other backends retain host pan handling.
+
+Radio-side DSP, profiles, DAX/IQ, TX drive/keying and firmware updates are
+undeclared. There is no daemon discovery or public receiver directory.
+Wider rows used for narrow-zoom recovery are mapped by RF frequency into the
 selected viewport before publication.
 
 ### Windows background receive
